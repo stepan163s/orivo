@@ -6,6 +6,15 @@
     <description>Most recent updates for Orivo.</description>
     <language>ru</language>
     <item>
+      <title>Orivo 1.2.1</title>
+      <pubDate>Sun, 13 Dec 2026 00:47:29 +0400</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <p>Нативный каталог использует системные настройки прокси macOS для запросов к TMDB.</p>
+      ]]></description>
+      <enclosure url="https://github.com/stepan163s/orivo/releases/download/v1.2.1/Orivo.dmg" sparkle:version="1.2.1" sparkle:shortVersionString="1.2.1" length="34639800" type="application/octet-stream" sparkle:edSignature="1c5d825hud1Zshg5BjYAsxVH1qQMJC8zD0X2X9hZ2FfSq1wrKwQeC/JnnTWDwbCo7PxY2US3Y+kuRc7vLpxTDQ==" />
+    </item>
+    <item>
       <title>Orivo 1.2.0 (Release)</title>
       <pubDate>Thu, 10 Jul 2026 16:30:00 +0400</pubDate>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
