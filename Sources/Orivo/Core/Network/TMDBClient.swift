@@ -220,7 +220,6 @@ public final class TMDBClient: Sendable {
         config.httpMaximumConnectionsPerHost = 30
         config.timeoutIntervalForRequest = 10.0
         config.httpShouldUsePipelining = true
-        config.connectionProxyDictionary = [:]
         self.session = URLSession(configuration: config)
     }
     
