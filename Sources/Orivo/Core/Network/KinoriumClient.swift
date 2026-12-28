@@ -1,4 +1,5 @@
 import CryptoKit
+import Combine
 import Foundation
 
 public struct KinoriumWatchItem: Identifiable, Hashable, Sendable {
@@ -12,11 +13,26 @@ public struct KinoriumWatchItem: Identifiable, Hashable, Sendable {
 }
 
 @MainActor
-public final class KinoriumClient: Sendable {
+public final class KinoriumClient: ObservableObject {
     public static let shared = KinoriumClient()
     
+    enum SessionState {
+        case checking, authenticated, needsLogin, unavailable
+    }
+
+    enum SessionError: LocalizedError {
+        case needsLogin
+
+        var errorDescription: String? {
+            "Войдите заново в Кинориум в разделе «Настройки → Синхронизация»."
+        }
+    }
+
+    @Published private(set) var sessionState: SessionState = .checking
+    private var checkID = UUID()
+
     private init() {}
-    
+
     private let baseURL = URL(string: "https://api.kinorium.com/1.0.3/")!
     private let apiSalt = "Sole8dya$ovbDi9I$adta"
     private let userAgent = "Kinorium/1.56.0 (Android 16)"
@@ -79,31 +95,9 @@ public final class KinoriumClient: Sendable {
         ]
         request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
         
-        let (data, response) = try await session.data(for: request)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let responseString = String(data: data, encoding: .utf8) ?? ""
-        
-        LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Authentication response status \(statusCode)")
-        
-        guard statusCode == 200 else {
-            throw NSError(domain: "KinoriumClient", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Ошибка соединения с сервером Кинориум (Status \(statusCode))"])
-        }
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "KinoriumClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось прочитать ответ сервера Кинориум"])
-        }
-        
-        if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
-            let msg = json["resultMessage"] as? String ?? "Неизвестная ошибка авторизации"
-            throw NSError(domain: "KinoriumClient", code: resultCode, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
-        
-        let authPayload = extractAuthPayload(from: json, fallbackResponse: responseString)
-        SettingsManager.shared.settings.kinoriumToken = authPayload.token
-        SettingsManager.shared.settings.kinoriumEmail = authPayload.email ?? email
-        SettingsManager.shared.saveSettings()
+        try await completeLogin(request, email: email)
     }
-    
+
     public func authenticateWithApple(accessTokenID: String, email: String, secret: String) async throws {
         guard !accessTokenID.isEmpty, !secret.isEmpty else {
             throw NSError(domain: "KinoriumClient", code: -5, userInfo: [NSLocalizedDescriptionKey: "Apple ID не вернул токен авторизации"])
@@ -125,44 +119,9 @@ public final class KinoriumClient: Sendable {
         ]
         request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
         
-        let (data, response) = try await session.data(for: request)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let responseString = String(data: data, encoding: .utf8) ?? ""
-        
-        LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Apple authentication response status \(statusCode)")
-        
-        guard statusCode == 200 else {
-            throw NSError(domain: "KinoriumClient", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Ошибка соединения с сервером Кинориум (Status \(statusCode))"])
-        }
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "KinoriumClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось прочитать ответ сервера Кинориум"])
-        }
-        
-        if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
-            let msg = json["resultMessage"] as? String ?? "Неизвестная ошибка авторизации"
-            throw NSError(domain: "KinoriumClient", code: resultCode, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
-        
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw NSError(domain: "KinoriumClient", code: -6, userInfo: [NSLocalizedDescriptionKey: "Сервер Кинориум не вернул HTTP-ответ"])
-        }
-        
-        let cookieHeader = sessionCookieHeader(from: httpResponse)
-        guard !cookieHeader.isEmpty else {
-            throw NSError(domain: "KinoriumClient", code: -7, userInfo: [NSLocalizedDescriptionKey: "Кинориум не вернул cookie авторизации"])
-        }
-        
-        let authDict = (json["data"] as? [String: Any]) ?? json
-        SettingsManager.shared.settings.kinoriumToken = cookieHeader
-        SettingsManager.shared.settings.kinoriumEmail = firstString(in: authDict, keys: ["email"]) ?? email
-        SettingsManager.shared.saveSettings()
-        
-        if responseString.contains("\"key\":false") {
-            throw NSError(domain: "KinoriumClient", code: -8, userInfo: [NSLocalizedDescriptionKey: "Кинориум отклонил подпись запроса"])
-        }
+        try await completeLogin(request, email: email)
     }
-    
+
     public func authenticateWithGoogle(accessToken: String, email: String, secret: String) async throws {
         guard !accessToken.isEmpty, !secret.isEmpty else {
             throw NSError(domain: "KinoriumClient", code: -5, userInfo: [NSLocalizedDescriptionKey: "Google Sign-In не вернул токен авторизации"])
@@ -183,44 +142,70 @@ public final class KinoriumClient: Sendable {
         ]
         request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
         
+        try await completeLogin(request, email: email)
+    }
+
+    private func completeLogin(_ request: URLRequest, email: String) async throws {
+        var request = request
+        request.httpShouldHandleCookies = false
         let (data, response) = try await session.data(for: request)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let responseString = String(data: data, encoding: .utf8) ?? ""
-        
-        LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Google authentication response status \(statusCode)")
-        
-        guard statusCode == 200 else {
-            throw NSError(domain: "KinoriumClient", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Ошибка соединения с сервером Кинориум (Status \(statusCode))"])
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
         }
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "KinoriumClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось прочитать ответ сервера Кинориум"])
+        if let code = json["resultCode"] as? Int, [401, 403].contains(code),
+           !SettingsManager.shared.settings.kinoriumToken.isEmpty {
+            throw SessionError.needsLogin
         }
-        
-        if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
-            let msg = json["resultMessage"] as? String ?? "Неизвестная ошибка авторизации"
-            throw NSError(domain: "KinoriumClient", code: resultCode, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
-        
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw NSError(domain: "KinoriumClient", code: -6, userInfo: [NSLocalizedDescriptionKey: "Сервер Кинориум не вернул HTTP-ответ"])
-        }
-        
-        let cookieHeader = sessionCookieHeader(from: httpResponse)
-        guard !cookieHeader.isEmpty else {
-            throw NSError(domain: "KinoriumClient", code: -7, userInfo: [NSLocalizedDescriptionKey: "Кинориум не вернул cookie авторизации"])
-        }
-        
-        let authDict = (json["data"] as? [String: Any]) ?? json
-        SettingsManager.shared.settings.kinoriumToken = cookieHeader
-        SettingsManager.shared.settings.kinoriumEmail = firstString(in: authDict, keys: ["email"]) ?? email
+        let profile = try requireSuccess(json)
+        let cookies = sessionCookieHeader(from: http)
+        try await loginWithCookies(cookies, email: firstString(in: profile, keys: ["email"]) ?? email)
+    }
+
+    func loginWithCookies(_ cookies: String, email: String) async throws {
+        guard Self.hasSessionCookies(cookies) else { throw SessionError.needsLogin }
+        let previous = SettingsManager.shared.settings.kinoriumToken
+        _ = try await fetchLists(cookieHeader: cookies)
+        try Task.checkCancellation()
+        guard SettingsManager.shared.settings.kinoriumToken == previous else { throw CancellationError() }
+        checkID = UUID()
+        SettingsManager.shared.settings.kinoriumToken = cookies
+        SettingsManager.shared.settings.kinoriumEmail = email
         SettingsManager.shared.saveSettings()
-        
-        if responseString.contains("\"key\":false") {
-            throw NSError(domain: "KinoriumClient", code: -8, userInfo: [NSLocalizedDescriptionKey: "Кинориум отклонил подпись запроса"])
+        sessionState = .authenticated
+    }
+
+    func logout() {
+        checkID = UUID()
+        SettingsManager.shared.settings.kinoriumToken = ""
+        SettingsManager.shared.settings.kinoriumEmail = ""
+        SettingsManager.shared.saveSettings()
+        sessionState = .needsLogin
+    }
+
+    static func hasSessionCookies(_ value: String) -> Bool {
+        let parts = value.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+        return ["auth=", "PHPSESSID="].allSatisfy { prefix in
+            parts.contains { $0.hasPrefix(prefix) && $0.count > prefix.count }
         }
     }
-    
+
+    func checkSession() async {
+        let id = UUID()
+        checkID = id
+        sessionState = .checking
+        do {
+            let cookies = try await validSessionCookieHeader()
+            guard id == checkID else { return }
+            _ = try await fetchLists(cookieHeader: cookies)
+            guard id == checkID, !Task.isCancelled else { return }
+            sessionState = .authenticated
+        } catch {
+            guard id == checkID, !Task.isCancelled else { return }
+            sessionState = error is SessionError ? .needsLogin : .unavailable
+        }
+    }
+
     public func signedURL(method: String, queryItems: [URLQueryItem] = []) throws -> URL {
         var allItems = [URLQueryItem(name: "method", value: method)]
         allItems.append(contentsOf: queryItems)
@@ -242,8 +227,7 @@ public final class KinoriumClient: Sendable {
         return url
     }
     
-    public func fetchFutureWatchlist(page: Int = 1, perPage: Int = 50) async throws -> [KinoriumWatchItem] {
-        let cookieHeader = try await validSessionCookieHeader()
+    private func fetchLists(cookieHeader: String) async throws -> [[String: Any]] {
         let listsJSON = try await getJSON(
             method: "getUList",
             queryItems: [
@@ -256,10 +240,17 @@ public final class KinoriumClient: Sendable {
         )
         
         let listsData = try requireSuccess(listsJSON)
-        guard let lists = (listsData["ulist"] as? [[String: Any]]) else {
-            return []
+        guard let lists = listsData["ulist"] as? [[String: Any]] else {
+            throw URLError(.cannotParseResponse)
         }
-        
+        return lists
+    }
+
+    public func fetchFutureWatchlist(page: Int = 1, perPage: Int = 50) async throws -> [KinoriumWatchItem] {
+        let cookieHeader = try await validSessionCookieHeader()
+        let lists = try await fetchLists(cookieHeader: cookieHeader)
+        guard cookieHeader == SettingsManager.shared.settings.kinoriumToken else { throw CancellationError() }
+        sessionState = .authenticated
         guard let futureList = lists.first(where: { ($0["special"] as? String) == "future" || ($0["title"] as? String) == "Буду смотреть" }),
               let listID = firstString(in: futureList, keys: ["ulist_id"]) else {
             return []
@@ -275,6 +266,7 @@ public final class KinoriumClient: Sendable {
             cookieHeader: cookieHeader
         )
         
+        guard cookieHeader == SettingsManager.shared.settings.kinoriumToken else { throw CancellationError() }
         let listObjectData = try requireSuccess(listObjectJSON)
         return extractWatchItems(from: listObjectData)
     }
@@ -297,19 +289,39 @@ public final class KinoriumClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         
         let (data, response) = try await session.data(for: request)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard statusCode == 200 else {
-            throw NSError(domain: "KinoriumClient", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Ошибка соединения с сервером Кинориум (Status \(statusCode))"])
+        return try await sessionResponse(data, response, cookieHeader: cookieHeader, checkingLists: method == "getUList")
+    }
+
+    private func sessionResponse(_ data: Data, _ response: URLResponse, cookieHeader: String, checkingLists: Bool = false) async throws -> [String: Any] {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let code = json?["resultCode"] as? Int
+        let message = (json?["resultMessage"] as? String ?? "").lowercased()
+        let challenge = message.contains("captcha") || message.contains("капч")
+        let denied = !challenge && json?["key"] as? Bool != false && (code == 401 || code == 403)
+        if denied && code == 403 && !checkingLists {
+            // Access to an individual list or operation can be denied even for a valid user.
+            if SettingsManager.shared.settings.kinoriumToken == cookieHeader {
+                await checkSession()
+                if sessionState == .needsLogin { throw SessionError.needsLogin }
+            }
+        } else if status == 401 || denied {
+            if SettingsManager.shared.settings.kinoriumToken == cookieHeader {
+                checkID = UUID()
+                sessionState = .needsLogin
+            }
+            throw SessionError.needsLogin
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "KinoriumClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось прочитать ответ сервера Кинориум"])
-        }
+        guard status == 200, let json else { throw URLError(.badServerResponse) }
         return json
     }
-    
+
     private func requireSuccess(_ json: [String: Any]) throws -> [String: Any] {
         if let keyOK = json["key"] as? Bool, !keyOK {
             throw NSError(domain: "KinoriumClient", code: -8, userInfo: [NSLocalizedDescriptionKey: "Кинориум отклонил подпись запроса"])
@@ -323,7 +335,7 @@ public final class KinoriumClient: Sendable {
     
     private func validSessionCookieHeader() async throws -> String {
         let storedToken = SettingsManager.shared.settings.kinoriumToken
-        if storedToken.contains("auth="), storedToken.contains("PHPSESSID=") {
+        if Self.hasSessionCookies(storedToken) {
             return storedToken
         }
         
@@ -332,14 +344,15 @@ public final class KinoriumClient: Sendable {
             let email = SettingsManager.shared.settings.kinoriumEmail
             try await authenticateWithApple(accessTokenID: token, email: email, secret: secret)
             let exchangedToken = SettingsManager.shared.settings.kinoriumToken
-            if exchangedToken.contains("auth="), exchangedToken.contains("PHPSESSID=") {
+            if Self.hasSessionCookies(exchangedToken) {
                 return exchangedToken
             }
         }
         
-        throw NSError(domain: "KinoriumClient", code: -9, userInfo: [NSLocalizedDescriptionKey: "Войдите в Кинориум в настройках, чтобы загрузить списки"])
+        sessionState = .needsLogin
+        throw SessionError.needsLogin
     }
-    
+
     private func parseTokenPayload(_ payload: String) -> [String: String] {
         payload.split(separator: ";").reduce(into: [String: String]()) { result, part in
             let pieces = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -425,28 +438,13 @@ public final class KinoriumClient: Sendable {
         )
     }
     
-    private func extractAuthPayload(from json: [String: Any], fallbackResponse: String) -> (token: String, email: String?) {
-        let authDict = (json["data"] as? [String: Any]) ?? json
-        let email = firstString(in: authDict, keys: ["email", "mail", "login"])
-        let tokenKeys = ["token", "access_token", "auth", "ukey", "signature", "user_id"]
-        let compactToken = tokenKeys
-            .compactMap { key -> String? in
-                guard let value = firstString(in: authDict, keys: [key]), !value.isEmpty else { return nil }
-                return "\(key)=\(value)"
-            }
-            .joined(separator: "; ")
-        
-        return (compactToken.isEmpty ? fallbackResponse : compactToken, email)
-    }
-    
     private func sessionCookieHeader(from response: HTTPURLResponse) -> String {
         let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: response.allHeaderFields.reduce(into: [String: String]()) { result, item in
             if let key = item.key as? String, let value = item.value as? String {
                 result[key] = value
             }
         }, for: baseURL)
-        let storedCookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
-        let sessionCookies = (responseCookies + storedCookies).filter { $0.name == "auth" || $0.name == "PHPSESSID" }
+        let sessionCookies = responseCookies.filter { $0.name == "auth" || $0.name == "PHPSESSID" }
         let uniqueCookies = Dictionary(sessionCookies.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
         
         return uniqueCookies
@@ -487,6 +485,9 @@ public final class KinoriumClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         
         var components = URLComponents()
@@ -495,21 +496,10 @@ public final class KinoriumClient: Sendable {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         
         let (data, response) = try await session.data(for: request)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard statusCode == 200 else {
-            throw NSError(domain: "KinoriumClient", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Ошибка соединения (Status \(statusCode))"])
-        }
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "KinoriumClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось прочитать ответ сервера"])
-        }
-        
-        if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
-            let msg = json["resultMessage"] as? String ?? "Ошибка API Кинориум"
-            throw NSError(domain: "KinoriumClient", code: resultCode, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
+        let json = try await sessionResponse(data, response, cookieHeader: cookieHeader)
+        _ = try requireSuccess(json)
     }
-    
+
     public func searchMovieID(title: String, year: String?) async -> String? {
         do {
             let json = try await getJSON(

@@ -126,15 +126,17 @@ struct KinoriumWebView: NSViewRepresentable {
         private func checkForCookies(in webView: WKWebView) {
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                 guard let self else { return }
-                let cookieString = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                
-                if cookies.contains(where: { 
-                    let name = $0.name.lowercased()
-                    return name.contains("session") || name.contains("token") || name.contains("user_id") || name == "auth"
-                }) {
+                let profileCookies = cookies.filter {
+                    let domain = $0.domain.lowercased()
+                    return domain == "kinorium.com" || domain.hasSuffix(".kinorium.com")
+                }
+                let cookieString = profileCookies
+                    .filter { $0.name == "auth" || $0.name == "PHPSESSID" }
+                    .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                if KinoriumClient.hasSessionCookies(cookieString) {
                     LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Login cookies intercepted successfully!")
                     DispatchQueue.main.async {
-                        self.parent.onComplete(.cookie(cookieString: cookieString, cookies: cookies))
+                        self.parent.onComplete(.cookie(cookieString: cookieString, cookies: profileCookies))
                     }
                 }
             }

@@ -9,7 +9,8 @@ public struct SettingsView: View {
     
     @AppStorage("catalogInterfaceMode") private var catalogInterfaceMode: String = "lampa"
     
-    @State private var activeCategory: SettingsCategory = .general
+    @State private var activeCategory: SettingsCategory
+    private let openKinorium: Bool
     @State private var showingAdvanced = false
     @State private var showingParserSettings = false
     @State private var showingExternalSettings = false
@@ -25,7 +26,7 @@ public struct SettingsView: View {
     @State private var traktPairingStatusText: String = ""
     @State private var isPollingTrakt = false
     
-    // Kinorium state
+    @ObservedObject private var kinorium = KinoriumClient.shared
     @State private var kinoriumInputEmail = ""
     @State private var kinoriumInputPassword = ""
     @State private var kinoriumStatusText = ""
@@ -36,7 +37,9 @@ public struct SettingsView: View {
     @State private var indexers: [JackettIndexer] = []
     @State private var isLoadingIndexers = false
     
-    public init(showSettings: Binding<Bool>) {
+    public init(showSettings: Binding<Bool>, openKinorium: Bool = false) {
+        self.openKinorium = openKinorium
+        self._activeCategory = State(initialValue: openKinorium ? .sync : .general)
         self._showSettings = showSettings
     }
     
@@ -98,11 +101,9 @@ public struct SettingsView: View {
                             return name.contains("mail") || name.contains("login") || name.contains("user") || name.contains("name")
                         })?.value ?? "OAuth Profile"
                         
-                        settingsManager.updateSetting(\.kinoriumToken, value: cookiesString)
-                        settingsManager.updateSetting(\.kinoriumEmail, value: extractedEmail)
-                        settingsManager.saveSettings()
-                        kinoriumStatusText = "Успешно авторизовано!"
-                        
+                        performKinoriumLogin {
+                            try await kinorium.loginWithCookies(cookiesString, email: extractedEmail)
+                        }
                     case .deepLink(let rawURL, let parameters):
                         let isGoogle = rawURL.contains("type=google")
                         let email = isGoogle 
@@ -113,33 +114,11 @@ public struct SettingsView: View {
                             : (parameters["access_token[id]"] ?? "")
                         let secret = parameters["secret"] ?? ""
                         
-                        if isGoogle {
-                            kinoriumStatusText = "Завершаем авторизацию через Google..."
-                        } else {
-                            kinoriumStatusText = "Завершаем авторизацию через Apple ID..."
-                        }
-                        
-                        isLoggingInKinorium = true
-                        Task {
-                            do {
-                                if isGoogle {
-                                    try await KinoriumClient.shared.authenticateWithGoogle(accessToken: token, email: email, secret: secret)
-                                } else {
-                                    try await KinoriumClient.shared.authenticateWithApple(accessTokenID: token, email: email, secret: secret)
-                                }
-                                await MainActor.run {
-                                    if isGoogle {
-                                        self.kinoriumStatusText = "Успешно авторизовано через Google!"
-                                    } else {
-                                        self.kinoriumStatusText = "Успешно авторизовано через Apple ID!"
-                                    }
-                                    self.isLoggingInKinorium = false
-                                }
-                            } catch {
-                                await MainActor.run {
-                                    self.kinoriumStatusText = "Ошибка: \(error.localizedDescription)"
-                                    self.isLoggingInKinorium = false
-                                }
+                        performKinoriumLogin {
+                            if isGoogle {
+                                try await kinorium.authenticateWithGoogle(accessToken: token, email: email, secret: secret)
+                            } else {
+                                try await kinorium.authenticateWithApple(accessTokenID: token, email: email, secret: secret)
                             }
                         }
                     }
@@ -230,27 +209,34 @@ public struct SettingsView: View {
                     .padding(24)
                     .transition(.move(edge: .trailing))
                 } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 20) {
-                            Text(activeCategory.title(loc: loc))
-                                .font(.system(size: 24, weight: .bold, design: .rounded))
-                                .foregroundColor(.white)
-                                .padding(.bottom, 8)
-                            
-                            switch activeCategory {
-                            case .general:
-                                largeGeneralCategory
-                            case .parser:
-                                largeParserCategory
-                            case .components:
-                                largeComponentsCategory
-                            case .sync:
-                                largeSyncCategory
-                            case .external:
-                                largeExternalCategory
+                    ScrollViewReader { reader in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 20) {
+                                Text(activeCategory.title(loc: loc))
+                                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white)
+                                    .padding(.bottom, 8)
+
+                                switch activeCategory {
+                                case .general:
+                                    largeGeneralCategory
+                                case .parser:
+                                    largeParserCategory
+                                case .components:
+                                    largeComponentsCategory
+                                case .sync:
+                                    largeSyncCategory
+                                case .external:
+                                    largeExternalCategory
+                                }
+                            }
+                            .padding(24)
+                        }
+                        .onAppear {
+                            if openKinorium {
+                                reader.scrollTo("kinorium", anchor: .top)
                             }
                         }
-                        .padding(24)
                     }
                     .transition(.opacity)
                 }
@@ -924,7 +910,7 @@ public struct SettingsView: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white.opacity(0.4))
                     Spacer()
-                    if !settingsManager.settings.kinoriumEmail.isEmpty {
+                    if kinorium.sessionState == .authenticated {
                         Text(loc.currentLanguage == "ru" ? "Вошли в \(settingsManager.settings.kinoriumEmail)" : "Active (\(settingsManager.settings.kinoriumEmail))")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.green)
@@ -941,7 +927,20 @@ public struct SettingsView: View {
                     .font(.system(size: 11))
                     .foregroundColor(.white.opacity(0.6))
                 
-                if settingsManager.settings.kinoriumEmail.isEmpty {
+                switch kinorium.sessionState {
+                case .checking:
+                    ProgressView(loc.currentLanguage == "ru" ? "Проверка сессии…" : "Checking session…")
+                        .controlSize(.small)
+                case .unavailable:
+                    Text(loc.currentLanguage == "ru" ? "Не удалось проверить сессию Кинориума." : "Could not verify your Kinorium session.")
+                    Button(loc.currentLanguage == "ru" ? "Повторить проверку" : "Retry") {
+                        Task { await kinorium.checkSession() }
+                    }
+                case .needsLogin:
+                    if !settingsManager.settings.kinoriumEmail.isEmpty {
+                        Text(loc.currentLanguage == "ru" ? "Сессия недействительна. Войдите заново." : "Your session is no longer valid. Sign in again.")
+                            .foregroundColor(.orange)
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
                             Button(action: {
@@ -1003,10 +1002,14 @@ public struct SettingsView: View {
                         }
                         .disabled(isLoggingInKinorium || kinoriumInputEmail.isEmpty || kinoriumInputPassword.isEmpty)
                     }
-                } else {
+                    .disabled(isLoggingInKinorium)
+                case .authenticated:
+                    EmptyView()
+                }
+
+                if kinorium.sessionState == .authenticated || kinorium.sessionState == .unavailable {
                     Button(action: {
-                        settingsManager.updateSetting(\.kinoriumToken, value: "")
-                        settingsManager.updateSetting(\.kinoriumEmail, value: "")
+                        kinorium.logout()
                         kinoriumInputEmail = ""
                         kinoriumInputPassword = ""
                         kinoriumStatusText = ""
@@ -1027,6 +1030,10 @@ public struct SettingsView: View {
             .padding(16)
             .background(Color.white.opacity(0.04))
             .cornerRadius(12)
+            .id("kinorium")
+            .task(id: settingsManager.settings.kinoriumBypassVPN) {
+                await kinorium.checkSession()
+            }
             
             // Box 6: Experimental Features
             VStack(alignment: .leading, spacing: 12) {
@@ -1152,25 +1159,27 @@ public struct SettingsView: View {
     }
     
     private func loginToKinorium() {
-        kinoriumStatusText = "Авторизация..."
+        performKinoriumLogin {
+            try await kinorium.authenticate(email: kinoriumInputEmail, password: kinoriumInputPassword)
+        }
+    }
+
+    private func performKinoriumLogin(_ login: @escaping @MainActor () async throws -> Void) {
+        guard !isLoggingInKinorium else { return }
         isLoggingInKinorium = true
-        
+        kinoriumStatusText = loc.currentLanguage == "ru" ? "Проверка входа…" : "Verifying sign-in…"
         Task {
+            defer { isLoggingInKinorium = false }
             do {
-                try await KinoriumClient.shared.authenticate(email: kinoriumInputEmail, password: kinoriumInputPassword)
-                await MainActor.run {
-                    self.kinoriumStatusText = "Успешно авторизовано!"
-                    self.isLoggingInKinorium = false
-                }
+                try await login()
+                kinoriumInputPassword = ""
+                kinoriumStatusText = ""
             } catch {
-                await MainActor.run {
-                    self.kinoriumStatusText = "Ошибка: \(error.localizedDescription)"
-                    self.isLoggingInKinorium = false
-                }
+                kinoriumStatusText = "Ошибка: \(error.localizedDescription)"
             }
         }
     }
-    
+
     // MARK: - Compact Settings View
     private var compactSettingsView: some View {
         VStack(spacing: 0) {

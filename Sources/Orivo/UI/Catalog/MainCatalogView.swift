@@ -57,6 +57,8 @@ public struct MainCatalogView: View {
     @State private var kinoriumWatchlist: [KinoriumWatchItem] = []
     @State private var kinoriumWatchlistError: String? = nil
     @State private var isLoadingKinoriumWatchlist = false
+    @State private var openKinoriumSettings = false
+    @ObservedObject private var kinorium = KinoriumClient.shared
     
     @StateObject private var library = LibraryManager.shared
     @AppStorage("catalogInterfaceMode") private var catalogInterfaceMode: String = "lampa"
@@ -345,7 +347,8 @@ public struct MainCatalogView: View {
                             .padding(.top, 40)
                         
                     case .settings:
-                        SettingsView(showSettings: .constant(true))
+                        SettingsView(showSettings: .constant(true), openKinorium: openKinoriumSettings)
+                            .onDisappear { openKinoriumSettings = false }
                             .padding(.top, 40)
                     }
                 }
@@ -552,7 +555,7 @@ public struct MainCatalogView: View {
                     Spacer()
                     
                     Button(action: {
-                        Task { await loadKinoriumWatchlist(force: true) }
+                        Task { await loadKinoriumWatchlist() }
                     }) {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise")
@@ -573,6 +576,13 @@ public struct MainCatalogView: View {
                             .padding(.top, 80)
                         Spacer()
                     }
+                } else if kinorium.sessionState == .needsLogin {
+                    Button("Войти в Кинориум") {
+                        openKinoriumSettings = true
+                        selectedTab = .settings
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
                 } else if let kinoriumWatchlistError {
                     VStack(spacing: 12) {
                         Spacer().frame(height: 80)
@@ -619,7 +629,7 @@ public struct MainCatalogView: View {
             }
         }
         .task {
-            await loadKinoriumWatchlist(force: false)
+            await loadKinoriumWatchlist()
         }
     }
     
@@ -715,10 +725,8 @@ public struct MainCatalogView: View {
         }
     }
     
-    private func loadKinoriumWatchlist(force: Bool) async {
-        if !force, !kinoriumWatchlist.isEmpty {
-            return
-        }
+    private func loadKinoriumWatchlist() async {
+        kinoriumWatchlist = []
         isLoadingKinoriumWatchlist = true
         kinoriumWatchlistError = nil
         do {
@@ -1061,6 +1069,7 @@ struct HeroMarqueeView: View {
                 } placeholder: {
                     Color.black.opacity(0.4)
                 }
+                .id(media.backdropURL)
                 .frame(height: 420)
                 .frame(maxWidth: .infinity)
                 .clipped()
