@@ -6,6 +6,18 @@
     <description>Most recent updates for Orivo.</description>
     <language>ru</language>
     <item>
+      <title>Orivo 1.2.2</title>
+      <pubDate>Tue, 29 Dec 2026 00:59:53 +0400</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <ul>
+          <li>При переключении фильмов на главной странице баннер меняется вместе с названием.</li>
+          <li>Orivo проверяет сессию Кинориума и предлагает войти заново, если она отсутствует или истекла. При сетевой ошибке проверку можно повторить.</li>
+        </ul>
+      ]]></description>
+      <enclosure url="https://github.com/stepan163s/orivo/releases/download/v1.2.2/Orivo.dmg" sparkle:version="1.2.2" sparkle:shortVersionString="1.2.2" length="34677483" type="application/octet-stream" sparkle:edSignature="NyCM4hkG0+3wmR0jLgihCkXTsX/h4baRBs8FXCZKmX+wbC1dyWh/gOYveaGlxPNlhOWvEhBsWkiNi8Xo5kkqDQ==" />
+    </item>
+    <item>
       <title>Orivo 1.2.1</title>
       <pubDate>Sun, 13 Dec 2026 00:47:29 +0400</pubDate>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
