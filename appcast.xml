@@ -1,6 +1,26 @@
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"  xmlns:dc="http://purl.org/dc/elements/1.1/">
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
+    <item>
+      <title>Orivo 1.2.3</title>
+      <pubDate>Thu, 31 Dec 2026 00:13:15 GMT</pubDate>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description>Orivo 1.2.3 для Mac с Apple Silicon · macOS 26 или новее
+
+• Встроенная Lampa открывается из ресурсов приложения. Каталог TMDB показывает доступные подборки при частичном сбое сети.
+• Улучшены переходы и увеличена область нажатия кнопок бокового меню.
+• История учитывает воспроизведение. Перемотка к финалу сама по себе больше не отмечает фильм просмотренным.
+• Исправлены выбор сезона и серии, буферизация и закрытие плеера.
+• Кинориум поддерживает вход через системное окно Apple, загрузку длинных списков, оценки и мини-отзывы из карточки фильма. Онлайн-просмотр включается в настройках.
+• Восстановление TorrServer сохраняет базу и настройки. Исправлен перезапуск сервисов.
+• Данные входа переносятся в связку ключей macOS. При первом запуске система может запросить доступ.
+• Запрос подключения Android нужно разрешить в настройках внешних серверов. Секреты аккаунтов остаются на Mac.
+• Проверка обновлений запускается вместе с Orivo.
+
+Если старая версия не предлагает обновление, скачайте DMG вручную. Полностью завершите Orivo через меню и замените приложение в папке «Программы».
+</description>
+      <enclosure url="https://github.com/stepan163s/orivo/releases/download/v1.2.3/Orivo.dmg" sparkle:version="1.2.3" sparkle:shortVersionString="1.2.3" sparkle:edSignature="73t5CBRHT+hOZ7nT7NSk+FnFz0mMijedJrXW87Y1h9b+25L3tNdvpgjpxiF2ia3iq/Fyl8d+27rEAX0xMWLmBQ==" type="application/octet-stream" length="42197153" />
+    </item>
     <title>Orivo Changelog</title>
     <link>https://raw.githubusercontent.com/stepan163s/orivo/main/appcast.xml</link>
     <description>Most recent updates for Orivo.</description>
