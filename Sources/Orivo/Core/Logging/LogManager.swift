@@ -14,12 +14,24 @@ public final class LogManager: @unchecked Sendable {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             fatalError("Cannot locate Application Support directory — system is misconfigured.")
         }
-        self.logDirectory = appSupport.appendingPathComponent("Orivo/logs", isDirectory: true)
+        if ProcessInfo.processInfo.processName.contains("swiftpm-testing-helper") || ProcessInfo.processInfo.processName.contains("xctest") || Bundle.main.bundleURL.pathExtension == "xctest" {
+            self.logDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("OrivoTest-" + UUID().uuidString)
+            return
+        } else {
+            self.logDirectory = appSupport.appendingPathComponent("Orivo/logs", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
     }
     
+    static func redacted(_ text: String) -> String {
+        if text.range(of: #"(?i)(access.token|refresh.token|api.?key|password|authorization|cookie|secret|bearer |magnet:|[?&]token=|KinoriumWebView: JS:)"#, options: .regularExpression) != nil {
+            return "[private]"
+        }
+        return text.replacingOccurrences(of: #"(?i)\b[a-z][a-z0-9+.-]*://\S+"#, with: "[URL]", options: .regularExpression)
+    }
+
     public func log(serviceId: String, text: String, isError: Bool = false) {
-        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanText = Self.redacted(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else { return }
         
         let timestamp = Self.dateFormatter.string(from: Date())
@@ -57,6 +69,7 @@ public final class LogManager: @unchecked Sendable {
     }
     
     private func writeToDisk(serviceId: String, line: String) {
+        guard !logDirectory.lastPathComponent.hasPrefix("OrivoTest-") else { return }
         let fileURL = logDirectory.appendingPathComponent("\(serviceId).log")
         
         // Rotate log file if it exceeds 5 MB

@@ -431,7 +431,9 @@ public final class SolverServer: @unchecked Sendable {
             let port = ServiceManager.shared.resolvedFlareSolverrPort
             do {
                 let resolvedPort = NWEndpoint.Port(rawValue: UInt16(port)) ?? 8191
-                let listener = try NWListener(using: .tcp, on: resolvedPort)
+                let params = NWParameters.tcp
+                params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: resolvedPort)
+                let listener = try NWListener(using: params)
                 self.listener = listener
                 
                 listener.stateUpdateHandler = { state in

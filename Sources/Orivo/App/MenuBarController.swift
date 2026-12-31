@@ -98,13 +98,15 @@ public final class MenuBarController: NSObject {
     }
     
     @objc private func restartClicked() {
-        ServiceManager.shared.stopAllServices()
-        // Wait and start
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            ServiceManager.shared.startAllAutoStartServices()
+        Task {
+            let manager = ServiceManager.shared
+            for service in manager.services {
+                _ = await manager.stopAndWait(service.id)
+            }
+            manager.startAllAutoStartServices()
         }
     }
-    
+
     @objc private func checkUpdatesClicked() {
         LogManager.shared.log(serviceId: "system", text: "Checking for Orivo system service updates...")
         OrivoUpdater.shared.checkForUpdates()

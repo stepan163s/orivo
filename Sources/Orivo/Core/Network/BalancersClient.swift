@@ -60,9 +60,16 @@ public final class BalancersClient: Sendable {
         LogManager.shared.log(serviceId: "system", text: "BalancersClient: Searching HDRezka for title: \(title) (\(year ?? ""))")
         
         // 1. Search Query
-        let encodedTitle = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let searchURL = URL(string: "\(rezkaBaseURL)/search/?do=search&subaction=search&story=\(encodedTitle)")!
-        
+        let mirror = rezkaBaseURL
+        guard let base = URL(string: mirror), let scheme = base.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), base.host != nil,
+              var search = URLComponents(url: base.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)
+        else { throw URLError(.badURL) }
+        search.queryItems = [URLQueryItem(name: "do", value: "search"),
+                             URLQueryItem(name: "subaction", value: "search"),
+                             URLQueryItem(name: "story", value: title)]
+        guard let searchURL = search.url else { throw URLError(.badURL) }
+
         var request = URLRequest(url: searchURL)
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         
@@ -162,12 +169,12 @@ public final class BalancersClient: Sendable {
         // 4. Fetch streams for each translator from the AJAX endpoint
         for trans in translators {
             do {
-                let ajaxURL = URL(string: "\(rezkaBaseURL)/ajax/get_cdn_series/")!
+                let ajaxURL = base.appendingPathComponent("ajax/get_cdn_series/")
                 var ajaxRequest = URLRequest(url: ajaxURL)
                 ajaxRequest.httpMethod = "POST"
                 ajaxRequest.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 ajaxRequest.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-                ajaxRequest.setValue("\(rezkaBaseURL)/", forHTTPHeaderField: "Referer")
+                ajaxRequest.setValue("\(mirror)/", forHTTPHeaderField: "Referer")
                 
                 let bodyParams = "id=\(resolvedMovieId)&translator_id=\(trans.id)&action=get_movie"
                 ajaxRequest.httpBody = bodyParams.data(using: .utf8)

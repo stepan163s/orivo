@@ -13,11 +13,12 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.5.2")
     ],
     targets: [
-        .target(
+        // Header-only bindings to libmpv. Swift Build must not link a Cmpv.o.
+        .systemLibrary(
             name: "Cmpv",
-            path: "Sources/Cmpv",
-            publicHeadersPath: "include"
+            path: "Sources/Cmpv"
         ),
+        .testTarget(name: "OrivoTests", dependencies: ["Orivo"]),
         .executableTarget(
             name: "Orivo",
             dependencies: [

@@ -4,8 +4,12 @@ public struct SearchQuery: Identifiable {
     public let id = UUID()
     public let text: String
     public let episodeNumber: Int?
+    public let season: Int?
+    public let episodeID: Int?
     
-    public init(text: String, episodeNumber: Int? = nil) {
+    public init(text: String, episodeNumber: Int? = nil, season: Int? = nil, episodeID: Int? = nil) {
+        self.season = season
+        self.episodeID = episodeID
         self.text = text
         self.episodeNumber = episodeNumber
     }
@@ -28,6 +32,12 @@ public struct MovieDetailView: View {
     @State private var activeSearchTitle: String? = nil
     @State private var activeEpisodeIndex: Int? = nil // Index inside the torrent file list
     
+    @ObservedObject private var library = LibraryManager.shared
+    @State private var ratingTarget: KinoriumRatingTarget?
+    @State private var resolvingRating = false
+    @State private var ratingError: String?
+    @AppStorage("showOnlinePlayback") private var showOnlineButton = false
+
     // Online Balancers state
     @State private var showOnlineSelector = false
     @State private var onlineStreams: [BalancerStream] = []
@@ -122,70 +132,49 @@ public struct MovieDetailView: View {
                                 .lineSpacing(4)
                                 .padding(.top, 8)
                             
-                            // Watch / Bookmark Actions Row
-                            HStack(spacing: 12) {
-                                let isTV = media.mediaType == "tv" || media.releaseDate == nil
-                                if !isTV {
-                                    Button(action: {
-                                        LibraryManager.shared.addToHistory(media: media)
-                                        activeSearchQuery = SearchQuery(text: details?.computedTitle ?? media.computedTitle)
-                                        activeSearchTitle = details?.computedTitle ?? media.computedTitle
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "play.fill")
-                                            Text("Торренты")
-                                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    let isTV = media.isSeries
+                                    if !isTV {
+                                        Button {
+                                            let title = details?.computedTitle ?? media.computedTitle
+                                            activeSearchTitle = title
+                                            activeSearchQuery = SearchQuery(text: title)
+                                        } label: {
+                                            actionLabel("Смотреть", icon: "play.fill", color: .blue)
                                         }
-                                        .padding(.horizontal, 20)
-                                        .padding(.vertical, 10)
-                                        .background(Color.blue)
-                                        .foregroundColor(.white)
-                                        .cornerRadius(8)
+                                        .help("Выбрать раздачу")
                                     }
-                                    .buttonStyle(PlainButtonStyle())
-                                    
-                                    Button(action: {
-                                        fetchOnlineStreams()
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "globe")
-                                            Text("Смотреть онлайн")
-                                                .font(.system(size: 13, weight: .bold, design: .rounded))
-                                        }
-                                        .padding(.horizontal, 20)
-                                        .padding(.vertical, 10)
-                                        .background(Color.green)
-                                        .foregroundColor(.white)
-                                        .cornerRadius(8)
+
+                                    Button(action: openRating) {
+                                        actionLabel(resolvingRating ? "Поиск…" : "Оценить", icon: "star.fill", color: .white.opacity(0.15))
                                     }
-                                    .buttonStyle(PlainButtonStyle())
+                                    .help("Оценка и мини-отзыв в Кинориуме")
+                                    .disabled(resolvingRating)
+
+                                    let isFav = library.isFavorite(media: media)
+                                    Button { library.toggleFavorite(media: media) } label: {
+                                        actionLabel(isFav ? "В избранном" : "В избранное", icon: isFav ? "checkmark" : "plus", color: .white.opacity(0.15))
+                                    }
                                 }
-                                
-                                let isFav = LibraryManager.shared.isFavorite(media: media)
-                                Button(action: {
-                                    LibraryManager.shared.toggleFavorite(media: media)
-                                }) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: isFav ? "checkmark" : "plus")
-                                            .font(.system(size: 13, weight: .bold))
-                                        Text(isFav ? "В избранном" : "В избранное")
-                                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                                if showOnlineButton && !media.isSeries {
+                                    Button(action: fetchOnlineStreams) {
+                                        actionLabel("Смотреть онлайн", icon: "globe", color: .green.opacity(0.6))
                                     }
-                                    .padding(.horizontal, 20)
-                                    .padding(.vertical, 10)
-                                    .background(Color.white.opacity(0.15))
-                                    .foregroundColor(.white)
-                                    .cornerRadius(8)
+                                    .disabled(details == nil)
                                 }
-                                .buttonStyle(PlainButtonStyle())
+                                if let ratingError {
+                                    Text(ratingError).font(.caption).foregroundColor(.orange)
+                                }
                             }
+                            .buttonStyle(.plain)
                             .padding(.top, 12)
                         }
                     }
                     .padding(.horizontal, 24)
                     
                     // TV Show Seasons & Episode details
-                    let isTV = media.mediaType == "tv" || media.releaseDate == nil
+                    let isTV = media.isSeries
                     if isTV {
                         if let details = details, let seasonsCount = details.numberOfSeasons, seasonsCount > 0 {
                             VStack(alignment: .leading, spacing: 16) {
@@ -207,6 +196,7 @@ public struct MovieDetailView: View {
                                     .pickerStyle(.menu)
                                     .frame(width: 140)
                                     .onChange(of: selectedSeason) { _ in
+                                        seasonDetail = nil
                                         Task {
                                             await loadSeasonEpisodes()
                                         }
@@ -251,8 +241,7 @@ public struct MovieDetailView: View {
                                                 Spacer()
                                                 
                                                 Button(action: {
-                                                    LibraryManager.shared.addToHistory(media: media)
-                                                     activeSearchQuery = SearchQuery(text: "\(details.computedTitle) s\(String(format: "%02d", selectedSeason))", episodeNumber: ep.episodeNumber)
+                                                     activeSearchQuery = SearchQuery(text: "\(details.computedTitle) s\(String(format: "%02d", selectedSeason))", episodeNumber: ep.episodeNumber, season: selectedSeason, episodeID: ep.id)
                                                      activeSearchTitle = "\(details.computedTitle) - s\(String(format: "%02d", selectedSeason))e\(String(format: "%02d", ep.episodeNumber))"
                                                 }) {
                                                     Image(systemName: "play.circle.fill")
@@ -476,8 +465,7 @@ public struct MovieDetailView: View {
                                             Button(action: {
                                                 showOnlineSelector = false
                                                 LogManager.shared.log(serviceId: "system", text: "Playing online stream URL: \(qual.url)")
-                                                LibraryManager.shared.addToHistory(media: media)
-                                                AppStateManager.shared.play(url: qual.url, title: "\(details.computedTitle) [\(qual.quality)]", mediaId: media.id, kinoriumID: media.kinoriumID)
+                                                AppStateManager.shared.play(url: qual.url, title: "\(details.computedTitle) [\(qual.quality)]", media: media)
                                             }) {
                                                 HStack {
                                                     Image(systemName: "play.fill")
@@ -516,13 +504,15 @@ public struct MovieDetailView: View {
             }
         }
         .frame(width: 800, height: 600)
+        .sheet(item: $ratingTarget) { target in
+            KinoriumRatingModalView(target: target)
+        }
         .sheet(item: $activeSearchQuery) { q in
             TorrentSelectorView(
                 query: q.text,
                 title: activeSearchTitle ?? media.computedTitle,
-                mediaId: media.id,
-                kinoriumId: media.kinoriumID,
-                targetEpisodeNumber: q.episodeNumber,
+                media: media,
+                targetEpisodeNumber: q.episodeNumber, season: q.season, episodeID: q.episodeID,
                 onClose: {
                     activeSearchQuery = nil
                 }
@@ -578,10 +568,10 @@ public struct MovieDetailView: View {
         }
         
         do {
-            let isTV = media.mediaType == "tv" || media.releaseDate == nil
+            let isTV = media.isSeries
             let fetchedDetails: TMDBMediaDetail
             
-            if let preloadedTask = PreloadTracker.shared.getPreloadedTask(for: media.id) {
+            if let preloadedTask = PreloadTracker.shared.getPreloadedTask(for: media.libraryKey) {
                 fetchedDetails = try await preloadedTask.value
                 if isTV {
                     await loadSeasonEpisodes()
@@ -599,7 +589,7 @@ public struct MovieDetailView: View {
             
             delaySpinnerTask.cancel()
             await MainActor.run {
-                if let clickTime = PreloadTracker.shared.pop(for: media.id) {
+                if let clickTime = PreloadTracker.shared.pop(for: media.libraryKey) {
                     let perceivedDuration = Date().timeIntervalSince(clickTime) * 1000
                     LogManager.shared.log(serviceId: "system", text: "Preload: PERCEIVED click-to-load duration is \(String(format: "%.1f", perceivedDuration))ms")
                 }
@@ -643,15 +633,17 @@ public struct MovieDetailView: View {
     }
     
     private func loadSeasonEpisodes() async {
+        let requested = selectedSeason
         await MainActor.run {
             withAnimation(.easeInOut(duration: 0.2)) {
                 self.isLoadingSeason = true
             }
         }
         do {
-            let fetchedSeason = try await TMDBClient.shared.fetchTVSeasonDetails(tvShowId: media.id, seasonNumber: selectedSeason)
+            let fetchedSeason = try await TMDBClient.shared.fetchTVSeasonDetails(tvShowId: media.id, seasonNumber: requested)
             
             await MainActor.run {
+                guard requested == selectedSeason else { return }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     self.seasonDetail = fetchedSeason
                 }
@@ -661,11 +653,51 @@ public struct MovieDetailView: View {
         }
         await MainActor.run {
             withAnimation(.easeInOut(duration: 0.35)) {
-                self.isLoadingSeason = false
+                if requested == selectedSeason { self.isLoadingSeason = false }
             }
         }
     }
     
+    private func actionLabel(_ title: String, icon: String, color: Color) -> some View {
+        Label(title, systemImage: icon)
+            .font(.system(size: 13, weight: .bold, design: .rounded))
+            .foregroundColor(.white)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(color, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func openRating() {
+        guard !resolvingRating else { return }
+        resolvingRating = true
+        ratingError = nil
+        let title = details?.computedTitle ?? media.computedTitle
+        let year = details?.computedReleaseYear ?? media.computedReleaseYear
+        Task {
+            defer { resolvingRating = false }
+            do {
+                let client = KinoriumClient.shared
+                await client.checkSession()
+                switch client.sessionState {
+                case .needsLogin: throw KinoriumClient.SessionError.needsLogin
+                case .unavailable, .checking: throw URLError(.cannotConnectToHost)
+                case .authenticated: break
+                }
+                var id = media.kinoriumID
+                if id == nil, !year.isEmpty {
+                    id = try await client.resolveMovieID(title: title, year: year, originalTitle: media.computedOriginalTitle)
+                }
+                guard let id else {
+                    ratingError = "Не удалось однозначно определить фильм в Кинориуме. Откройте его из списка «Буду смотреть»."
+                    return
+                }
+                ratingTarget = KinoriumRatingTarget(kinoriumID: id, title: year.isEmpty ? title : "\(title) (\(year))")
+            } catch {
+                ratingError = error.localizedDescription
+            }
+        }
+    }
+
     private func fetchOnlineStreams() {
         guard let details = details else { return }
         isLoadingOnline = true
@@ -709,92 +741,6 @@ extension View {
             self
             Spacer()
         }
-    }
-}
-
-public final class PreloadTracker: @unchecked Sendable {
-    public static let shared = PreloadTracker()
-    private var clickTimes: [Int: Date] = [:]
-    private var preloadingTasks: [Int: Task<TMDBMediaDetail, any Error>] = [:]
-    private var preloadingTorrentTasks: [Int: Task<[JackettResult], any Error>] = [:]
-    private let lock = NSLock()
-    
-    public func start(for mediaId: Int) {
-        lock.lock()
-        clickTimes[mediaId] = Date()
-        lock.unlock()
-    }
-    
-    public func pop(for mediaId: Int) -> Date? {
-        lock.lock()
-        let time = clickTimes.removeValue(forKey: mediaId)
-        lock.unlock()
-        return time
-    }
-    
-    public func startPreload(media: TMDBMedia) {
-        lock.lock()
-        clickTimes[media.id] = Date()
-        
-        // 1. Movie details preload
-        if preloadingTasks[media.id] == nil {
-            let task = Task<TMDBMediaDetail, any Error> {
-                let isTV = media.mediaType == "tv" || media.releaseDate == nil
-                let fetchedDetails: TMDBMediaDetail
-                if isTV {
-                    fetchedDetails = try await TMDBClient.shared.fetchTVShowDetails(id: media.id)
-                } else {
-                    fetchedDetails = try await TMDBClient.shared.fetchMovieDetails(id: media.id)
-                }
-                
-                // Prefetch the poster in background immediately
-                if let posterURL = fetchedDetails.posterURL {
-                    Task {
-                        _ = try? await PreloadTracker.preloadImage(url: posterURL)
-                    }
-                }
-                
-                return fetchedDetails
-            }
-            preloadingTasks[media.id] = task
-        }
-        
-        // 2. Movie torrent search preload (only for Movies, TV shows search per-episode later)
-        let isTV = media.mediaType == "tv" || media.releaseDate == nil
-        if !isTV && preloadingTorrentTasks[media.id] == nil {
-            let torrentTask = Task<[JackettResult], any Error> {
-                return try await JackettClient.shared.search(query: media.computedTitle)
-            }
-            preloadingTorrentTasks[media.id] = torrentTask
-        }
-        
-        lock.unlock()
-    }
-    
-    public func getPreloadedTask(for mediaId: Int) -> Task<TMDBMediaDetail, any Error>? {
-        lock.lock()
-        let task = preloadingTasks.removeValue(forKey: mediaId)
-        lock.unlock()
-        return task
-    }
-    
-    public func getPreloadedTorrentTask(for mediaId: Int) -> Task<[JackettResult], any Error>? {
-        lock.lock()
-        let task = preloadingTorrentTasks.removeValue(forKey: mediaId)
-        lock.unlock()
-        return task
-    }
-    
-    public static func preloadImage(url: URL) async throws -> NSImage {
-        if let cached = ImageCache.shared.get(for: url) {
-            return cached
-        }
-        let (data, _) = try await MovieDetailView.prefetchSession.data(from: url)
-        guard let nsImage = NSImage(data: data) else {
-            throw URLError(.cannotDecodeContentData)
-        }
-        ImageCache.shared.set(nsImage, for: url)
-        return nsImage
     }
 }
 

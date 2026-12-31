@@ -40,7 +40,7 @@
 
 | | |
 |---|---|
-| **OS** | macOS 13.0 Ventura or newer |
+| **OS** | See the release notes for the minimum macOS version required by the bundled libraries |
 | **Architecture** | Apple Silicon (M1/M2/M3/M4) and Intel |
 | **Disk Space** | ~200 MB |
 

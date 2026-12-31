@@ -56,7 +56,9 @@ public struct MainCatalogView: View {
     @State private var errorMessage: String? = nil
     @State private var kinoriumWatchlist: [KinoriumWatchItem] = []
     @State private var kinoriumWatchlistError: String? = nil
-    @State private var isLoadingKinoriumWatchlist = false
+    @State private var isLoadingKinoriumWatchlist = true
+    @State private var watchlistUpdatedAt: Date?
+    @State private var watchlistRequestID = UUID()
     @State private var openKinoriumSettings = false
     @ObservedObject private var kinorium = KinoriumClient.shared
     
@@ -65,8 +67,20 @@ public struct MainCatalogView: View {
     @AppStorage("cardTransitionStyle") private var cardTransitionStyle: String = "native"
     @State private var showOrivoAccountAlert = false
     
+    // Lampa owns one web view shared by its catalog tabs.
+    @State private var searchTask: Task<Void, Never>?
+    @State private var matchTask: Task<Void, Never>?
+    @State private var searchError: String?
+    @State private var retry = 0
+
+    private var usesLampa: Bool {
+        catalogInterfaceMode == "lampa" && [.trending, .movies, .tvShows, .search].contains(selectedTab)
+    }
+
+    private var pageID: String { usesLampa ? "lampa" : selectedTab.id }
+
     public init() {}
-    
+
     public var body: some View {
         ZStack {
             HStack(spacing: 0) {
@@ -76,41 +90,38 @@ public struct MainCatalogView: View {
                 Spacer().frame(height: 52)
                 
                 // Group 1: General Navigation
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 0) {
                     sidebarItem(for: .search)
                     sidebarItem(for: .trending)
                     sidebarItem(for: .movies)
                     sidebarItem(for: .tvShows)
                 }
-                .padding(.horizontal, 8)
                 .padding(.bottom, 20)
                 
                 // Group 2: Library (Медиатека)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 0) {
                     Text("Медиатека")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.white.opacity(0.3))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 4)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 8)
                     
                     sidebarItem(for: .history)
                     sidebarItem(for: .favorites)
                     sidebarItem(for: .kinoriumWatchlist)
                 }
-                .padding(.horizontal, 8)
                 .padding(.bottom, 20)
                 
                 // Group 3: Settings
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 0) {
                     Text("Система")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.white.opacity(0.3))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 4)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 8)
                     
                     sidebarItem(for: .settings)
                 }
-                .padding(.horizontal, 8)
                 
                 Spacer()
                 
@@ -155,210 +166,35 @@ public struct MainCatalogView: View {
                 Color(nsColor: .windowBackgroundColor)
                     .ignoresSafeArea()
                 
-                if catalogInterfaceMode == "lampa" && [.trending, .movies, .tvShows, .search].contains(selectedTab) {
-                    LibraryWebView()
-                        .ignoresSafeArea()
-                } else {
-                    switch selectedTab {
-                    case .trending:
-                        ScrollView {
-                            VStack(spacing: 28) {
-                                if !trendingMovies.isEmpty {
-                                    HeroMarqueeView(items: trendingMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                // Top 10 giant overlay list
-                                if !trendingMovies.isEmpty {
-                                    RankSection(title: "Топ-10 за неделю", items: trendingMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                    .padding(.top, 10)
-                                }
-                                
-                                if !trendingTodayMovies.isEmpty {
-                                    HorizontalSection(title: "Сейчас смотрят", items: trendingTodayMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !trendingTVShows.isEmpty {
-                                    HorizontalSection(title: "Сериалы в тренде", items: trendingTVShows) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !topRatedMovies.isEmpty {
-                                    HorizontalSection(title: "Топ фильмов", items: topRatedMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !topRatedTVShows.isEmpty {
-                                    HorizontalSection(title: "Топ сериалов", items: topRatedTVShows) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !comedyMovies.isEmpty {
-                                    HorizontalSection(title: "Комедии", items: comedyMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !thrillerMovies.isEmpty {
-                                    HorizontalSection(title: "Триллеры", items: thrillerMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !scifiMovies.isEmpty {
-                                    HorizontalSection(title: "Фантастика", items: scifiMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !familyMovies.isEmpty {
-                                    HorizontalSection(title: "Семейные фильмы", items: familyMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !historyMovies.isEmpty {
-                                    HorizontalSection(title: "Исторические", items: historyMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                if !crimeMovies.isEmpty {
-                                    HorizontalSection(title: "Криминал", items: crimeMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                            }
-                            .padding(.bottom, 32)
-                        }
-                        .ignoresSafeArea()
-                        
-                    case .movies:
-                        ScrollView {
-                            VStack(spacing: 28) {
-                                if !popularMovies.isEmpty {
-                                    HeroMarqueeView(items: popularMovies) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                HorizontalSection(title: "Популярные фильмы", items: popularMovies) { media in
-                                    selectedMedia = media
-                                }
-                            }
-                            .padding(.bottom, 32)
-                        }
-                        .ignoresSafeArea()
-                        
-                    case .tvShows:
-                        ScrollView {
-                            VStack(spacing: 28) {
-                                if !popularTVShows.isEmpty {
-                                    HeroMarqueeView(items: popularTVShows) { media in
-                                        selectedMedia = media
-                                    }
-                                }
-                                
-                                HorizontalSection(title: "Популярные сериалы", items: popularTVShows) { media in
-                                    selectedMedia = media
-                                }
-                            }
-                            .padding(.bottom, 32)
-                        }
-                        .ignoresSafeArea()
-                        
-                    case .search:
-                        VStack(spacing: 0) {
-                            Spacer().frame(height: 52)
-                            
-                            // Search Bar Header
-                            HStack(spacing: 12) {
-                                HStack {
-                                    Image(systemName: "magnifyingglass")
-                                        .foregroundColor(.white.opacity(0.4))
-                                    TextField("Поиск фильмов, сериалов...", text: $searchQuery)
-                                        .textFieldStyle(PlainTextFieldStyle())
-                                        .foregroundColor(.white)
-                                        .font(.system(size: 14))
-                                        .onSubmit {
-                                            performSearch()
-                                        }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.08))
-                                .cornerRadius(8)
-                                
-                                Button("Найти") {
-                                    performSearch()
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                            .padding(24)
-                            
-                            if isSearching {
-                                Spacer()
-                                ProgressView()
-                                Spacer()
-                            } else if searchResults.isEmpty {
-                                Spacer()
-                                VStack(spacing: 8) {
-                                    Image(systemName: "magnifyingglass")
-                                        .font(.system(size: 40))
-                                        .foregroundColor(.white.opacity(0.3))
-                                    Text("Введите поисковый запрос")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.5))
-                                }
-                                Spacer()
-                            } else {
-                                ScrollView {
-                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 16)], spacing: 20) {
-                                        ForEach(searchResults) { media in
-                                            MovieCard(media: media) { selected in
-                                                selectedMedia = selected
-                                            }
-                                        }
-                                    }
-                                    .padding(.horizontal, 24)
-                                    .padding(.bottom, 24)
-                                }
-                            }
-                        }
-                        
-                    case .history:
-                        historyView
-                            .padding(.top, 40)
-                        
-                    case .favorites:
-                        favoritesView
-                            .padding(.top, 40)
-                        
-                    case .kinoriumWatchlist:
-                        kinoriumWatchlistView
-                            .padding(.top, 40)
-                        
-                    case .settings:
-                        SettingsView(showSettings: .constant(true), openKinorium: openKinoriumSettings)
-                            .onDisappear { openKinoriumSettings = false }
-                            .padding(.top, 40)
+                ZStack {
+                    if usesLampa {
+                        LibraryWebView()
+                            .ignoresSafeArea()
+                    } else {
+                        nativePage
                     }
                 }
-                
+                .id(pageID)
+                .transition(.opacity)
+                .zIndex(1)
+
                 // Loading Overlay (Only visible in native mode)
                 if isLoading && catalogInterfaceMode == "native" {
                     Color.black.opacity(0.4)
                         .ignoresSafeArea()
+                        .zIndex(2)
                     ProgressView()
                         .scaleEffect(1.2)
+                        .zIndex(3)
+                }
+            }
+            .animation(.easeInOut(duration: 0.32), value: pageID)
+            .safeAreaInset(edge: .bottom) {
+                if let errorMessage, !usesLampa, [.trending, .movies, .tvShows].contains(selectedTab) {
+                    HStack {
+                        Text(errorMessage)
+                        Button("Повторить") { retry += 1 }
+                    }.padding()
                 }
             }
         }
@@ -367,6 +203,8 @@ public struct MainCatalogView: View {
             Color.black.opacity(0.55)
                 .ignoresSafeArea()
                 .transition(.opacity)
+                // Keep the dimming layer above the catalog until its fade finishes.
+                .zIndex(1)
                 .onTapGesture {
                     withAnimation(.easeInOut(duration: 0.3)) {
                         selectedMedia = nil
@@ -393,7 +231,7 @@ public struct MainCatalogView: View {
         .frame(minWidth: 850, minHeight: 600)
         .onChange(of: selectedMedia) { media in
             if let media = media {
-                PreloadTracker.shared.start(for: media.id)
+                PreloadTracker.shared.start(for: media.libraryKey)
             }
         }
         .alert("Orivo Account", isPresented: $showOrivoAccountAlert) {
@@ -404,37 +242,221 @@ public struct MainCatalogView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("CloseCatalogSheets"))) { _ in
             selectedMedia = nil
         }
-        .task {
+        .onChange(of: searchQuery) { _ in
+            searchTask?.cancel()
+            isSearching = false
+            searchResults = []
+            searchError = nil
+        }
+        .onChange(of: selectedTab) { _ in matchTask?.cancel() }
+        .onDisappear { searchTask?.cancel(); matchTask?.cancel() }
+        .task(id: retry) {
             await loadFeedData()
         }
     }
     
     @ViewBuilder
-    private func sidebarItem(for tab: CatalogTab) -> some View {
-        Button(action: {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                selectedTab = tab
+    private var nativePage: some View {
+        switch selectedTab {
+        case .trending:
+            ScrollView {
+                VStack(spacing: 28) {
+                    if !trendingMovies.isEmpty {
+                        HeroMarqueeView(items: trendingMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    // Top 10 giant overlay list
+                    if !trendingMovies.isEmpty {
+                        RankSection(title: "Топ-10 за неделю", items: trendingMovies) { media in
+                            selectedMedia = media
+                        }
+                        .padding(.top, 10)
+                    }
+
+                    if !trendingTodayMovies.isEmpty {
+                        HorizontalSection(title: "Сейчас смотрят", items: trendingTodayMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !trendingTVShows.isEmpty {
+                        HorizontalSection(title: "Сериалы в тренде", items: trendingTVShows) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !topRatedMovies.isEmpty {
+                        HorizontalSection(title: "Топ фильмов", items: topRatedMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !topRatedTVShows.isEmpty {
+                        HorizontalSection(title: "Топ сериалов", items: topRatedTVShows) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !comedyMovies.isEmpty {
+                        HorizontalSection(title: "Комедии", items: comedyMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !thrillerMovies.isEmpty {
+                        HorizontalSection(title: "Триллеры", items: thrillerMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !scifiMovies.isEmpty {
+                        HorizontalSection(title: "Фантастика", items: scifiMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !familyMovies.isEmpty {
+                        HorizontalSection(title: "Семейные фильмы", items: familyMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !historyMovies.isEmpty {
+                        HorizontalSection(title: "Исторические", items: historyMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    if !crimeMovies.isEmpty {
+                        HorizontalSection(title: "Криминал", items: crimeMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+                }
+                .padding(.bottom, 32)
             }
-        }) {
-            HStack(spacing: 12) {
-                Image(systemName: tab.icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 18, alignment: .leading)
-                Text(tab.rawValue)
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
-                Spacer()
+            .ignoresSafeArea()
+
+        case .movies:
+            ScrollView {
+                VStack(spacing: 28) {
+                    if !popularMovies.isEmpty {
+                        HeroMarqueeView(items: popularMovies) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    HorizontalSection(title: "Популярные фильмы", items: popularMovies) { media in
+                        selectedMedia = media
+                    }
+                }
+                .padding(.bottom, 32)
             }
-            .foregroundColor(selectedTab == tab ? .white : .white.opacity(0.7))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(selectedTab == tab ? Color.white.opacity(0.12) : Color.clear)
-            )
+            .ignoresSafeArea()
+
+        case .tvShows:
+            ScrollView {
+                VStack(spacing: 28) {
+                    if !popularTVShows.isEmpty {
+                        HeroMarqueeView(items: popularTVShows) { media in
+                            selectedMedia = media
+                        }
+                    }
+
+                    HorizontalSection(title: "Популярные сериалы", items: popularTVShows) { media in
+                        selectedMedia = media
+                    }
+                }
+                .padding(.bottom, 32)
+            }
+            .ignoresSafeArea()
+
+        case .search:
+            VStack(spacing: 0) {
+                Spacer().frame(height: 52)
+
+                // Search Bar Header
+                HStack(spacing: 12) {
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.white.opacity(0.4))
+                        TextField("Поиск фильмов, сериалов...", text: $searchQuery)
+                            .textFieldStyle(PlainTextFieldStyle())
+                            .foregroundColor(.white)
+                            .font(.system(size: 14))
+                            .onSubmit {
+                                performSearch()
+                            }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(8)
+
+                    Button("Найти") {
+                        performSearch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+
+                if isSearching {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                } else if searchResults.isEmpty {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 40))
+                            .foregroundColor(.white.opacity(0.3))
+                        Text(searchError ?? "Введите поисковый запрос")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 16)], spacing: 20) {
+                            ForEach(searchResults, id: \.libraryKey) { media in
+                                MovieCard(media: media) { selected in
+                                    selectedMedia = selected
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+
+        case .history:
+            historyView
+                .padding(.top, 40)
+
+        case .favorites:
+            favoritesView
+                .padding(.top, 40)
+
+        case .kinoriumWatchlist:
+            kinoriumWatchlistView
+                .padding(.top, 40)
+
+        case .settings:
+            SettingsView(showSettings: .constant(true), openKinorium: openKinoriumSettings)
+                .onDisappear { openKinoriumSettings = false }
+                .padding(.top, 40)
         }
-        .buttonStyle(PlainButtonStyle())
     }
-    
+
+    private func sidebarItem(for tab: CatalogTab) -> some View {
+        SidebarButton(title: tab.rawValue, icon: tab.icon, isSelected: selectedTab == tab) {
+            selectedTab = tab
+        }
+    }
+
     @ViewBuilder
     private var favoritesView: some View {
         ScrollView {
@@ -464,7 +486,7 @@ public struct MainCatalogView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 16)], spacing: 20) {
-                        ForEach(favorites) { media in
+                        ForEach(favorites, id: \.libraryKey) { media in
                             MovieCard(media: media) { selected in
                                 selectedMedia = selected
                             }
@@ -525,7 +547,7 @@ public struct MainCatalogView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 16)], spacing: 20) {
-                        ForEach(history) { media in
+                        ForEach(history, id: \.libraryKey) { media in
                             MovieCard(media: media) { selected in
                                 selectedMedia = selected
                             }
@@ -547,9 +569,15 @@ public struct MainCatalogView: View {
                         Text("Кинориум: Буду смотреть")
                             .font(.system(size: 24, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text("Список загружается напрямую через API Кинориума")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.45))
+                        Group {
+                            if let watchlistUpdatedAt, kinorium.sessionState == .authenticated {
+                                Text("Обновлено в \(watchlistUpdatedAt.formatted(.dateTime.hour().minute().second()))")
+                            } else if isLoadingKinoriumWatchlist {
+                                Text("Загружаем список из Кинориума…")
+                            }
+                        }
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.55))
                     }
                     
                     Spacer()
@@ -634,589 +662,99 @@ public struct MainCatalogView: View {
     }
     
     private func loadFeedData() async {
-        guard trendingMovies.isEmpty else { return }
-        isLoading = true
-        AppPerfTracker.shared.start("Catalog Load - Stage 1 (Essential)")
-        do {
-            async let trendMovies = TMDBClient.shared.fetchTrendingMovies()
-            async let trendTV = TMDBClient.shared.fetchTrendingTVShows()
-            async let popMovies = TMDBClient.shared.fetchPopularMovies()
-            async let popTV = TMDBClient.shared.fetchPopularTVShows()
-            
-            // Wait for essential feeds first
-            let loadedTrendMovies = try await trendMovies
-            let loadedTrendTV = try await trendTV
-            let loadedPopMovies = try await popMovies
-            let loadedPopTV = try await popTV
-            
-            // Render primary shelves immediately
-            self.trendingMovies = loadedTrendMovies
-            self.trendingTVShows = loadedTrendTV
-            self.popularMovies = loadedPopMovies
-            self.popularTVShows = loadedPopTV
-            
-            isLoading = false
-            AppPerfTracker.shared.stop("Catalog Load - Stage 1 (Essential)")
-            
-            // Load remaining feeds in the background
-            Task {
-                AppPerfTracker.shared.start("Catalog Load - Stage 2 (Background Genres)")
-                do {
-                    async let trendToday = TMDBClient.shared.fetchTrendingToday()
-                    async let topMovies = TMDBClient.shared.fetchTopRatedMovies()
-                    async let topTV = TMDBClient.shared.fetchTopRatedTVShows()
-                    
-                    async let comedy = TMDBClient.shared.fetchMoviesByGenre(id: 35)
-                    async let thriller = TMDBClient.shared.fetchMoviesByGenre(id: 53)
-                    async let scifi = TMDBClient.shared.fetchMoviesByGenre(id: 878)
-                    async let family = TMDBClient.shared.fetchMoviesByGenre(id: 10751)
-                    async let history = TMDBClient.shared.fetchMoviesByGenre(id: 36)
-                    async let crime = TMDBClient.shared.fetchMoviesByGenre(id: 80)
-                    
-                    let loadedTrendToday = try await trendToday
-                    let loadedTopMovies = try await topMovies
-                    let loadedTopTV = try await topTV
-                    let loadedComedy = try await comedy
-                    let loadedThriller = try await thriller
-                    let loadedScifi = try await scifi
-                    let loadedFamily = try await family
-                    let loadedHistory = try await history
-                    let loadedCrime = try await crime
-                    
-                    await MainActor.run {
-                        self.trendingTodayMovies = loadedTrendToday
-                        self.topRatedMovies = loadedTopMovies
-                        self.topRatedTVShows = loadedTopTV
-                        
-                        self.comedyMovies = loadedComedy
-                        self.thrillerMovies = loadedThriller
-                        self.scifiMovies = loadedScifi
-                        self.familyMovies = loadedFamily
-                        self.historyMovies = loadedHistory
-                        self.crimeMovies = loadedCrime
-                        AppPerfTracker.shared.stop("Catalog Load - Stage 2 (Background Genres)")
-                    }
-                } catch {
-                    AppPerfTracker.shared.stop("Catalog Load - Stage 2 (Background Genres)")
-                    LogManager.shared.log(serviceId: "system", text: "Background catalog feed loading failed: \(error.localizedDescription)", isError: true)
+        errorMessage = nil
+        isLoading = trendingMovies.isEmpty
+        await withTaskGroup(of: (Int, [TMDBMedia]?).self) { group in
+            group.addTask { (0, try? await TMDBClient.shared.fetchTrendingMovies()) }
+            group.addTask { (1, try? await TMDBClient.shared.fetchTrendingTVShows()) }
+            group.addTask { (2, try? await TMDBClient.shared.fetchPopularMovies()) }
+            group.addTask { (3, try? await TMDBClient.shared.fetchPopularTVShows()) }
+            group.addTask { (4, try? await TMDBClient.shared.fetchTrendingToday()) }
+            group.addTask { (5, try? await TMDBClient.shared.fetchTopRatedMovies()) }
+            group.addTask { (6, try? await TMDBClient.shared.fetchTopRatedTVShows()) }
+            group.addTask { (7, try? await TMDBClient.shared.fetchMoviesByGenre(id: 35)) }
+            group.addTask { (8, try? await TMDBClient.shared.fetchMoviesByGenre(id: 53)) }
+            group.addTask { (9, try? await TMDBClient.shared.fetchMoviesByGenre(id: 878)) }
+            group.addTask { (10, try? await TMDBClient.shared.fetchMoviesByGenre(id: 10751)) }
+            group.addTask { (11, try? await TMDBClient.shared.fetchMoviesByGenre(id: 36)) }
+            group.addTask { (12, try? await TMDBClient.shared.fetchMoviesByGenre(id: 80)) }
+            for await (index, items) in group {
+                if Task.isCancelled { return }
+                if index < 4 { isLoading = false }
+                guard let items else {
+                    errorMessage = "Не удалось загрузить часть каталога TMDB."
+                    continue
+                }
+                switch index {
+                case 0: trendingMovies = items
+                case 1: trendingTVShows = items
+                case 2: popularMovies = items
+                case 3: popularTVShows = items
+                case 4: trendingTodayMovies = items
+                case 5: topRatedMovies = items
+                case 6: topRatedTVShows = items
+                case 7: comedyMovies = items
+                case 8: thrillerMovies = items
+                case 9: scifiMovies = items
+                case 10: familyMovies = items
+                case 11: historyMovies = items
+                case 12: crimeMovies = items
+                default: break
                 }
             }
-        } catch {
-            self.errorMessage = error.localizedDescription
-            isLoading = false
-            AppPerfTracker.shared.stop("Catalog Load - Stage 1 (Essential)")
         }
+        isLoading = false
     }
-    
+
     private func performSearch() {
-        guard !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        searchTask?.cancel()
         isSearching = true
-        AppPerfTracker.shared.start("Search Movies: \(searchQuery)")
-        Task {
-            defer {
-                isSearching = false
-                AppPerfTracker.shared.stop("Search Movies: \(searchQuery)")
-            }
+        searchError = nil
+        searchTask = Task {
             do {
-                self.searchResults = try await TMDBClient.shared.searchMulti(query: searchQuery)
+                let items = try await TMDBClient.shared.searchMulti(query: query)
+                guard !Task.isCancelled else { return }
+                searchResults = items
+                if items.isEmpty { searchError = "Ничего не найдено" }
             } catch {
-                print("Search failed: \(error.localizedDescription)")
+                guard !Task.isCancelled else { return }
+                searchResults = []
+                searchError = error.localizedDescription
             }
+            isSearching = false
         }
     }
-    
+
     private func loadKinoriumWatchlist() async {
-        kinoriumWatchlist = []
+        let requestID = UUID()
+        watchlistRequestID = requestID
+        watchlistUpdatedAt = nil
         isLoadingKinoriumWatchlist = true
         kinoriumWatchlistError = nil
         do {
-            kinoriumWatchlist = try await KinoriumClient.shared.fetchFutureWatchlist()
+            let items = try await KinoriumClient.shared.fetchFutureWatchlist()
+            guard watchlistRequestID == requestID, !Task.isCancelled else { return }
+            kinoriumWatchlist = items
+            watchlistUpdatedAt = Date()
         } catch {
+            guard watchlistRequestID == requestID, !Task.isCancelled else { return }
             kinoriumWatchlistError = error.localizedDescription
         }
         isLoadingKinoriumWatchlist = false
     }
     
     private func selectKinoriumItem(_ item: KinoriumWatchItem) {
-        isLoadingKinoriumWatchlist = true
-        AppPerfTracker.shared.start("Resolve Kinorium Watchlist Item: \(item.title)")
-        Task {
-            defer {
-                AppPerfTracker.shared.stop("Resolve Kinorium Watchlist Item: \(item.title)")
-            }
+        matchTask?.cancel()
+        matchTask = Task {
             do {
-                let query = item.originalTitle ?? item.title
-                if !query.isEmpty {
-                    let results = try await TMDBClient.shared.searchMulti(query: query)
-                    
-                    let match = results.first(where: { res in
-                        if let year = item.year, !year.isEmpty {
-                            return res.computedReleaseYear == year
-                        }
-                        return false
-                    }) ?? results.first
-                    
-                    await MainActor.run {
-                        if let match {
-                            var matchCopy = match
-                            matchCopy.kinoriumID = item.kinoriumID
-                            self.selectedMedia = matchCopy
-                        } else {
-                            Task {
-                                do {
-                                    let localResults = try await TMDBClient.shared.searchMulti(query: item.title)
-                                    let localMatch = localResults.first(where: { res in
-                                        if let year = item.year, !year.isEmpty {
-                                            return res.computedReleaseYear == year
-                                        }
-                                        return false
-                                    }) ?? localResults.first
-                                    
-                                    await MainActor.run {
-                                        if let localMatch {
-                                            var localMatchCopy = localMatch
-                                            localMatchCopy.kinoriumID = item.kinoriumID
-                                            self.selectedMedia = localMatchCopy
-                                        }
-                                    }
-                                } catch {}
-                            }
-                        }
-                    }
-                }
+                let match = try await CatalogMatch.resolve(item)
+                guard !Task.isCancelled else { return }
+                selectedMedia = match
             } catch {
-                print("Error searching TMDB: \(error.localizedDescription)")
-            }
-            await MainActor.run {
-                isLoadingKinoriumWatchlist = false
-            }
-        }
-    }
-}
-
-// SwiftUI Visual Effect view for macOS Translucent Sidebars
-struct VisualEffectView: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
-    
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        return view
-    }
-    
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-    }
-}
-
-// Horizontal Scroll section for feeds
-struct HorizontalSection: View {
-    let title: String
-    let items: [TMDBMedia]
-    let onSelect: (TMDBMedia) -> Void
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.system(size: 16, weight: .bold, design: .rounded))
-                .foregroundColor(.white)
-                .padding(.horizontal, 24)
-            
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 16) {
-                    ForEach(items) { media in
-                        MovieCard(media: media, onSelect: onSelect)
-                    }
-                }
-                .padding(.horizontal, 24)
-            }
-        }
-    }
-}
-
-// Custom movie card without title/year labels for the Top 10 rank layout
-struct RankMovieCard: View {
-    let media: TMDBMedia
-    let onSelect: (TMDBMedia) -> Void
-    @State private var isHovered = false
-    
-    var body: some View {
-        Button(action: {
-            PreloadTracker.shared.startPreload(media: media)
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                onSelect(media)
-            }
-        }) {
-            ZStack(alignment: .topTrailing) {
-                CachedAsyncImage(url: media.posterURL) { image in
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.white.opacity(0.06))
-                        .overlay(
-                            Image(systemName: "film")
-                                .foregroundColor(.white.opacity(0.2))
-                        )
-                }
-                .frame(width: 130, height: 195)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .shadow(radius: isHovered ? 8 : 2)
-                .scaleEffect(isHovered ? 1.03 : 1.0)
-                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isHovered)
-                
-                // Rating tag
-                if let rating = media.voteAverage, rating > 0 {
-                    Text(String(format: "%.1f", rating))
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(rating >= 7.0 ? Color.green.opacity(0.85) : Color.orange.opacity(0.85))
-                        )
-                        .padding(6)
-                }
-            }
-        }
-        .buttonStyle(PlainButtonStyle())
-        .onHover { hover in
-            isHovered = hover
-        }
-    }
-}
-
-// Horizontal Rank list (Top 10 overlay numbers)
-struct RankSection: View {
-    let title: String
-    let items: [TMDBMedia]
-    let onSelect: (TMDBMedia) -> Void
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.system(size: 16, weight: .bold, design: .rounded))
-                .foregroundColor(.white)
-                .padding(.horizontal, 24)
-            
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 28) {
-                    ForEach(Array(items.prefix(10).enumerated()), id: \.element.id) { index, media in
-                        HStack(alignment: .bottom, spacing: -25) {
-                            Text("\(index + 1)")
-                                .font(.system(size: 130, weight: .black, design: .rounded))
-                                .foregroundColor(.white.opacity(0.85))
-                                .offset(y: 20) // Offsets vertical padding of system font to sit on the baseline
-                                .zIndex(0)
-                            
-                            RankMovieCard(media: media, onSelect: onSelect)
-                                .zIndex(1)
-                        }
-                        .padding(.leading, index == 0 ? 12 : 0)
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 12) // Space for scale shadows
-            }
-        }
-    }
-}
-
-// Individual movie poster cell
-struct MovieCard: View {
-    let media: TMDBMedia
-    let onSelect: (TMDBMedia) -> Void
-    @State private var isHovered = false
-    
-    var body: some View {
-        Button(action: {
-            PreloadTracker.shared.startPreload(media: media)
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                onSelect(media)
-            }
-        }) {
-            VStack(alignment: .leading, spacing: 6) {
-                // Poster Image
-                ZStack(alignment: .topTrailing) {
-                    CachedAsyncImage(url: media.posterURL) { image in
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } placeholder: {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.white.opacity(0.06))
-                            .overlay(
-                                Image(systemName: "film")
-                                    .foregroundColor(.white.opacity(0.2))
-                            )
-                    }
-                    .frame(width: 130, height: 195)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .shadow(radius: isHovered ? 8 : 2)
-                    .scaleEffect(isHovered ? 1.03 : 1.0)
-                    .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isHovered)
-                    
-                    // Rating tag
-                    if let rating = media.voteAverage, rating > 0 {
-                        Text(String(format: "%.1f", rating))
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(rating >= 7.0 ? Color.green.opacity(0.85) : Color.orange.opacity(0.85))
-                            )
-                            .padding(6)
-                    }
-                }
-                
-                // Poster Title
-                Text(media.computedTitle)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .frame(width: 130, alignment: .leading)
-                
-                // Release Year
-                Text(media.computedReleaseYear)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundColor(.white.opacity(0.5))
-            }
-        }
-        .buttonStyle(PlainButtonStyle())
-        .onHover { hover in
-            isHovered = hover
-        }
-    }
-}
-
-struct KinoriumWatchItemCard: View {
-    let item: KinoriumWatchItem
-    let onSelect: (KinoriumWatchItem) -> Void
-    @State private var isHovered = false
-    
-    var body: some View {
-        Button(action: {
-            onSelect(item)
-        }) {
-            VStack(alignment: .leading, spacing: 6) {
-                CachedAsyncImage(url: item.posterURL) { image in
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.white.opacity(0.06))
-                        .overlay(
-                            Image(systemName: "film")
-                                .foregroundColor(.white.opacity(0.2))
-                        )
-                }
-                .frame(width: 130, height: 195)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .shadow(radius: isHovered ? 8 : 2)
-                .scaleEffect(isHovered ? 1.03 : 1.0)
-                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isHovered)
-                
-                Text(item.title)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .frame(width: 130, alignment: .leading)
-                
-                Text(item.year ?? item.originalTitle ?? "Кинориум")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-                    .frame(width: 130, alignment: .leading)
-            }
-        }
-        .buttonStyle(PlainButtonStyle())
-        .onHover { hover in
-            isHovered = hover
-        }
-    }
-}
-
-// Banner view for prominent hero layout (Apple TV Style)
-struct HeroMarqueeView: View {
-    let items: [TMDBMedia]
-    let onSelect: (TMDBMedia) -> Void
-    
-    @State private var currentIndex = 0
-    @State private var isHovered = false
-    @StateObject private var library = LibraryManager.shared
-    
-    var body: some View {
-        if items.isEmpty {
-            EmptyView()
-        } else {
-            let media = items[currentIndex % items.count]
-            
-            ZStack(alignment: .bottomLeading) {
-                // Backdrop Image
-                CachedAsyncImage(url: media.backdropURL) { image in
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    Color.black.opacity(0.4)
-                }
-                .id(media.backdropURL)
-                .frame(height: 420)
-                .frame(maxWidth: .infinity)
-                .clipped()
-                
-                // Vignette gradient overlays
-                LinearGradient(
-                    colors: [Color.black.opacity(0.8), Color.black.opacity(0.3), Color.clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 420)
-                
-                LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.2), Color(nsColor: .windowBackgroundColor)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 420)
-                
-                // Content Overlay
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("ПОПУЛЯРНОЕ НА ORIVO")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.15))
-                        .cornerRadius(4)
-                    
-                    Text(media.computedTitle)
-                        .font(.system(size: 34, weight: .black, design: .rounded))
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                        .shadow(radius: 6)
-                    
-                    HStack(spacing: 8) {
-                        Text(media.computedReleaseYear)
-                        Text("•")
-                        Text(media.mediaType == "tv" ? "Сериал" : "Фильм")
-                        if let rating = media.voteAverage, rating > 0 {
-                            Text("•")
-                            HStack(spacing: 3) {
-                                Image(systemName: "star.fill")
-                                    .foregroundColor(.yellow)
-                                Text(String(format: "%.1f", rating))
-                            }
-                        }
-                    }
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.white.opacity(0.9))
-                    .shadow(radius: 2)
-                    
-                    Text(media.overview ?? "")
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
-                        .foregroundColor(.white.opacity(0.8))
-                        .lineLimit(3)
-                        .frame(maxWidth: 520, alignment: .leading)
-                        .shadow(radius: 2)
-                    
-                    HStack(spacing: 12) {
-                        Button(action: {
-                            onSelect(media)
-                        }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                Text("Подробнее")
-                                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                            }
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 10)
-                            .background(Color.white)
-                            .foregroundColor(.black)
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        
-                        let isFav = library.isFavorite(media: media)
-                        Button(action: {
-                            library.toggleFavorite(media: media)
-                        }) {
-                            Image(systemName: isFav ? "checkmark" : "plus")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.white.opacity(0.2))
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
-                    .padding(.top, 8)
-                }
-                .padding(40)
-                
-                // Left & Right navigation arrows
-                if isHovered {
-                    HStack {
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: 0.4)) {
-                                currentIndex = (currentIndex - 1 + items.count) % items.count
-                            }
-                        }) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 40, height: 80)
-                                .background(Color.black.opacity(0.3))
-                                .cornerRadius(8)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        .padding(.leading, 12)
-                        
-                        Spacer()
-                        
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: 0.4)) {
-                                currentIndex = (currentIndex + 1) % items.count
-                            }
-                        }) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 40, height: 80)
-                                .background(Color.black.opacity(0.3))
-                                .cornerRadius(8)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        .padding(.trailing, 12)
-                    }
-                    .frame(height: 420)
-                }
-                
-                // Page Indicator dots
-                HStack(spacing: 6) {
-                    ForEach(0..<min(items.count, 8), id: \.self) { idx in
-                        Circle()
-                            .fill(idx == (currentIndex % items.count) ? Color.white : Color.white.opacity(0.3))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .frame(height: 420)
-            .onHover { hover in
-                withAnimation {
-                    isHovered = hover
-                }
+                guard !Task.isCancelled else { return }
+                AppStateManager.shared.showHUD(message: error.localizedDescription, isSuccess: false)
             }
         }
     }

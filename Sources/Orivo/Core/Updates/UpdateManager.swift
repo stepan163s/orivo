@@ -54,15 +54,15 @@ public final class UpdateManager: ObservableObject {
         case "jackett":
             if isARM {
                 return (
-                    url: "https://github.com/Jackett/Jackett/releases/latest/download/Jackett.Binaries.macOSARM64.tar.gz",
-                    sha256: "skip",
-                    version: "latest"
+                    url: "https://github.com/Jackett/Jackett/releases/download/v0.25.350/Jackett.Binaries.macOSARM64.tar.gz",
+                    sha256: "02e92834f61e8e4d229c7dacd78faea3b7a1e72a06fcedc91ab141997f1cbc84",
+                    version: "0.25.350"
                 )
             } else {
                 return (
-                    url: "https://github.com/Jackett/Jackett/releases/latest/download/Jackett.Binaries.macOS.tar.gz",
-                    sha256: "skip",
-                    version: "latest"
+                    url: "https://github.com/Jackett/Jackett/releases/download/v0.25.350/Jackett.Binaries.macOS.tar.gz",
+                    sha256: "aad2b79d4faab17cb010ef03fb50980b554d910c4c2bebee7fc04f6450d0eea0",
+                    version: "0.25.350"
                 )
             }
         default:
@@ -76,12 +76,17 @@ public final class UpdateManager: ObservableObject {
         sha256: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let url = URL(string: urlString) else {
+        guard downloadTasks[serviceId] == nil, let release = getOnboardingRelease(for: serviceId), release.url == urlString, release.sha256 == sha256, let url = URL(string: urlString) else {
             LogManager.shared.log(serviceId: serviceId, text: "Invalid URL string: \(urlString)", isError: true)
             completion(false)
             return
         }
         
+        let finished = completion
+        let completion: @MainActor @Sendable (Bool) -> Void = { success in
+            self.downloadTasks[serviceId] = nil
+            finished(success)
+        }
         ServiceManager.shared.setStatus(serviceId: serviceId, status: .installing)
         LogManager.shared.log(serviceId: serviceId, text: "Starting download from \(url.lastPathComponent)")
         
@@ -106,6 +111,7 @@ public final class UpdateManager: ObservableObject {
         let task = session.downloadTask(with: url)
         downloadTasks[serviceId] = task
         task.resume()
+        session.finishTasksAndInvalidate()
     }
     
     private func finalizeInstallation(
@@ -117,6 +123,7 @@ public final class UpdateManager: ObservableObject {
         LogManager.shared.log(serviceId: serviceId, text: "Download completed. Verifying SHA256...")
         
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { try? FileManager.default.removeItem(at: tempURL) }
             if !self.verifySHA256(fileURL: tempURL, expectedHash: sha256) {
                 LogManager.shared.log(serviceId: serviceId, text: "SHA256 checksum mismatch! Download is corrupted.", isError: true)
                 DispatchQueue.main.async {
@@ -127,42 +134,23 @@ public final class UpdateManager: ObservableObject {
             }
             LogManager.shared.log(serviceId: serviceId, text: "SHA256 verification successful.")
             
-            DispatchQueue.main.sync {
-                if ServiceManager.shared.statuses[serviceId]?.isRunning ?? false {
-                    LogManager.shared.log(serviceId: serviceId, text: "Stopping active service before replacing binary.")
-                    ServiceManager.shared.stop(serviceId: serviceId)
-                }
-            }
-            
-            Thread.sleep(forTimeInterval: 1.0)
-            
-            DispatchQueue.main.sync {
-                ServiceManager.shared.setStatus(serviceId: serviceId, status: .repairing)
-            }
-            
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             let servicesDir = appSupport.appendingPathComponent("Orivo/services", isDirectory: true)
             let targetFolder = servicesDir.appendingPathComponent(serviceId, isDirectory: true)
             
             do {
-                if FileManager.default.fileExists(atPath: targetFolder.path) {
-                    try FileManager.default.removeItem(at: targetFolder)
+                let stage = servicesDir.appendingPathComponent(".stage-" + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: stage) }
+                try self.extract(archiveURL: tempURL, destinationURL: stage, serviceId: serviceId)
+                try self.flattenDirectoryIfNecessary(at: stage)
+                let name = serviceId == "torrserver" ? "TorrServer" : "jackett"
+                try ComponentInstall.validate(stage.appendingPathComponent(name))
+                let backup = servicesDir.appendingPathComponent(".previous-" + serviceId)
+                // Managed repairs only run on stopped services. Never kill another copy.
+                guard !ProcessSupervisor.shared.isAlive(serviceId: serviceId) else {
+                    throw CocoaError(.fileWriteNoPermission)
                 }
-                
-                try self.extract(archiveURL: tempURL, destinationURL: targetFolder, serviceId: serviceId)
-                self.flattenDirectoryIfNecessary(at: targetFolder)
-                
-                let binaryName = serviceId == "torrserver" ? "TorrServer" : "jackett"
-                let binaryPath = targetFolder.appendingPathComponent(binaryName).path
-                
-                if FileManager.default.fileExists(atPath: binaryPath) {
-                    let chmod = Process()
-                    chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
-                    chmod.arguments = ["+x", binaryPath]
-                    try chmod.run()
-                    chmod.waitUntilExit()
-                }
-                
+                try ComponentInstall.commit(stage: stage, target: targetFolder, backup: backup, name: name)
                 LogManager.shared.log(serviceId: serviceId, text: "Installation completed successfully.")
                 
                 DispatchQueue.main.async {
@@ -180,10 +168,7 @@ public final class UpdateManager: ObservableObject {
     }
     
     nonisolated private func verifySHA256(fileURL: URL, expectedHash: String) -> Bool {
-        if expectedHash.isEmpty || expectedHash.lowercased() == "skip" {
-            return true
-        }
-        
+        guard expectedHash.count == 64 else { return false }
         guard let data = try? Data(contentsOf: fileURL) else { return false }
         let hash = SHA256.hash(data: data)
         let hashString = hash.compactMap { String(format: "%02x", $0) }.joined()
@@ -226,7 +211,7 @@ public final class UpdateManager: ObservableObject {
         }
     }
     
-    nonisolated private func flattenDirectoryIfNecessary(at dir: URL) {
+    nonisolated private func flattenDirectoryIfNecessary(at dir: URL) throws {
         let fileManager = FileManager.default
         guard let contents = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         
@@ -248,6 +233,7 @@ public final class UpdateManager: ObservableObject {
                 try fileManager.removeItem(at: tempSubDir)
             } catch {
                 LogManager.shared.log(serviceId: "system", text: "Flatten directory failed: \(error.localizedDescription)", isError: true)
+                throw error
             }
         }
     }
@@ -263,6 +249,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
     }
     
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { completion(nil); return }
         let fileManager = FileManager.default
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let cacheDir = appSupport.appendingPathComponent("Orivo/cache", isDirectory: true)

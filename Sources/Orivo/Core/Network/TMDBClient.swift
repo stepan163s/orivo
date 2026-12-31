@@ -27,8 +27,9 @@ public struct TMDBMedia: Codable, Identifiable, Hashable, Sendable {
     public let firstAirDate: String? // For TV Shows
     public let mediaType: String?
     
-    // Non-decodable mutable property to carry Kinorium metadata
+    // Preserve a verified cross-service match when saving favorites and history.
     public var kinoriumID: String? = nil
+    var episodeID: Int? = nil
     
     public var computedTitle: String {
         return title ?? name ?? "Unknown Title"
@@ -63,14 +64,18 @@ public struct TMDBMedia: Codable, Identifiable, Hashable, Sendable {
         case releaseDate = "release_date"
         case firstAirDate = "first_air_date"
         case mediaType = "media_type"
+        case kinoriumID
     }
     
+    var isSeries: Bool { mediaType == "tv" || (mediaType == nil && (firstAirDate != nil || (name != nil && title == nil))) }
+    var libraryKey: String { (isSeries ? "tv:" : "movie:") + String(id) }
+
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
+        hasher.combine(libraryKey)
     }
     
     public static func == (lhs: TMDBMedia, rhs: TMDBMedia) -> Bool {
-        return lhs.id == rhs.id
+        return lhs.libraryKey == rhs.libraryKey
     }
 }
 

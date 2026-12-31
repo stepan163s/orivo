@@ -17,16 +17,6 @@ public final class ProcessSupervisor: @unchecked Sendable {
                 return
             }
             
-            // Forcibly kill any running processes with the same binary name to clean up orphaned instances from previous crashes
-            let killTask = Process()
-            killTask.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            killTask.arguments = ["-x", service.binaryName]
-            try? killTask.run()
-            killTask.waitUntilExit()
-            
-            // Give the OS a fraction of a second to release the bound sockets
-            Thread.sleep(forTimeInterval: 0.1)
-            
             LogManager.shared.log(serviceId: service.id, text: "Launching process from binary: \(binaryPath)")
             
             let process = Process()
@@ -83,7 +73,7 @@ public final class ProcessSupervisor: @unchecked Sendable {
                 LogManager.shared.log(serviceId: serviceId, text: "Process exited with code \(exitStatus)")
                 
                 if let supervisor = self {
-                    supervisor.handleProcessExit(serviceId: serviceId, exitStatus: exitStatus)
+                    supervisor.handleProcessExit(process: completedProcess, serviceId: serviceId, exitStatus: exitStatus)
                 }
             }
             
@@ -93,38 +83,32 @@ public final class ProcessSupervisor: @unchecked Sendable {
         }
     }
     
-    private func handleProcessExit(serviceId: String, exitStatus: Int32) {
+    private func handleProcessExit(process: Process, serviceId: String, exitStatus: Int32) {
         queue.async(flags: .barrier) {
+            guard self.processes[serviceId] === process else { return }
             self.processes[serviceId] = nil
             self.exitCodes[serviceId] = exitStatus
             
-            // Let the watchdog / service manager handle restart or crash reporting
-            EventBus.shared.post(.serviceStatusChanged(serviceId: serviceId, oldStatus: .healthy, newStatus: .failed))
         }
     }
-    
-    public func stop(serviceId: String) {
-        queue.sync(flags: .barrier) {
-            guard let process = processes[serviceId], process.isRunning else {
-                LogManager.shared.log(serviceId: serviceId, text: "Cannot stop: Process is not running.")
-                return
+
+    public func terminateOwned(_ id: String) async -> Bool {
+        guard let process = queue.sync(execute: { processes[id] }) else { return true }
+        if process.isRunning { process.terminate() }
+        for tick in 0..<60 {
+            if !process.isRunning { return true }
+            if tick == 40 {
+                queue.sync {
+                    if processes[id] === process && process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                }
             }
-            LogManager.shared.log(serviceId: serviceId, text: "Sending termination signal to process.")
-            process.terminate()
+            try? await Task.sleep(for: .milliseconds(50))
         }
+        return !process.isRunning
     }
-    
-    public func killProcess(serviceId: String) {
-        queue.sync(flags: .barrier) {
-            guard let process = processes[serviceId], process.isRunning else {
-                return
-            }
-            LogManager.shared.log(serviceId: serviceId, text: "Forcibly killing process.")
-            let pid = process.processIdentifier
-            kill(pid, SIGKILL)
-        }
-    }
-    
+
     public func isAlive(serviceId: String) -> Bool {
         var alive = false
         queue.sync {

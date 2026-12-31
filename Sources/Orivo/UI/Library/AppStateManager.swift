@@ -26,7 +26,11 @@ public class AppStateManager: ObservableObject {
     
     private init() {}
     
-    private var hasSentWatching = false
+    private var progress = WatchProgress()
+    private var episodeID: Int?
+    private var isSeries = false
+    private var pendingHistory: TMDBMedia?
+    private var kinoriumSession = ""
     private var lastSyncTime = Date.distantPast
     private var hudDismissTask: Task<Void, Never>? = nil
     
@@ -42,7 +46,9 @@ public class AppStateManager: ObservableObject {
         }
     }
     
-    public func play(url: String, title: String, mediaId: Int? = nil, kinoriumID: String? = nil) {
+    public func play(url: String, title: String, media: TMDBMedia? = nil) {
+        let mediaId = media?.id
+        let kinoriumID = media?.kinoriumID
         LogManager.shared.log(serviceId: "system", text: "AppStateManager: play called, URL: \(url), Title: \(title), mediaId: \(mediaId ?? -1), kinoriumID: \(kinoriumID ?? "nil")")
         // Destroy the old player instance if any
         if let player = activePlayer {
@@ -54,37 +60,30 @@ public class AppStateManager: ObservableObject {
         self.activePlayerURL = url
         self.activePlayerMediaId = mediaId
         self.activePlayerKinoriumID = kinoriumID
+        progress = WatchProgress()
+        isSeries = media?.isSeries ?? false
+        episodeID = media?.episodeID
+        self.pendingHistory = media
         self.activePlayer = player
-        self.hasSentWatching = false
+        self.kinoriumSession = SettingsManager.shared.settings.kinoriumToken
         self.lastSyncTime = Date.distantPast
         
         // Resolve Kinorium ID dynamically in the background if not provided
-        if kinoriumID == nil {
-            Task {
-                var cleanTitle = title
-                // Remove quality qualifiers like " [1080p]" or similar
-                if let idx = title.range(of: " [")?.lowerBound {
-                    cleanTitle = String(title[..<idx])
-                }
-                
-                LogManager.shared.log(serviceId: "system", text: "AppStateManager: kinoriumID is nil. Attempting to resolve via search for '\(cleanTitle)'...")
-                if let resolved = await KinoriumClient.shared.searchMovieID(title: cleanTitle, year: nil) {
-                    LogManager.shared.log(serviceId: "system", text: "AppStateManager: Resolved kinoriumID '\(resolved)' for movie '\(cleanTitle)'")
-                    await MainActor.run {
-                        // Check if we are still playing this movie
-                        if self.activePlayerTitle == title {
-                            self.activePlayerKinoriumID = resolved
-                        }
-                    }
-                } else {
-                    LogManager.shared.log(serviceId: "system", text: "AppStateManager: Failed to resolve kinoriumID for '\(cleanTitle)'")
-                }
+        if kinoriumID == nil, !isSeries, media?.computedReleaseYear.count == 4, !kinoriumSession.isEmpty {
+            Task { [weak player] in
+                let cleanTitle = media?.computedTitle ?? String(title.prefix { $0 != "[" })
+                let resolved = try? await KinoriumClient.shared.resolveMovieID(
+                    title: cleanTitle, year: media?.computedReleaseYear, originalTitle: media?.computedOriginalTitle
+                )
+                guard let player, activePlayer === player else { return }
+                activePlayerKinoriumID = resolved
             }
         }
         
-        player.onPlaybackProgress = { [weak self] current, total in
+        player.onPlaybackProgress = { [weak self, weak player] current, total in
             DispatchQueue.main.async {
-                self?.updateProgress(current: current, total: total)
+                guard let player else { return }
+                self?.updateProgress(from: player, current: current, total: total)
             }
         }
         
@@ -97,26 +96,16 @@ public class AppStateManager: ObservableObject {
         player.play(url: url)
     }
     
-    public func updateProgress(current: Double, total: Double) {
+    func updateProgress(from player: MpvPlayer, current: Double, total: Double) {
+        guard activePlayer === player else { return }
         self.onPlayerProgress?(current, total)
-        
-        // Track 5 minutes (300 seconds) watch time for Kinorium "watching" status
-        if let kinoriumID = self.activePlayerKinoriumID, !hasSentWatching, current >= 300.0 {
-            hasSentWatching = true
-            Task {
-                do {
-                    try await KinoriumClient.shared.setMovieStatus(movieID: kinoriumID, status: .watching)
-                    LogManager.shared.log(serviceId: "system", text: "Kinorium: Successfully set status to 'watching' for movie \(kinoriumID)")
-                    await MainActor.run {
-                        self.showHUD(message: "Кинориум: Смотрю", isSuccess: true)
-                    }
-                } catch {
-                    LogManager.shared.log(serviceId: "system", text: "Kinorium: Failed to set status to 'watching' for movie \(kinoriumID): \(error.localizedDescription)", isError: true)
-                    await MainActor.run {
-                        self.showHUD(message: "Кинориум: Ошибка статуса 'Смотрю'", isSuccess: false)
-                    }
-                }
-            }
+        // mpv also reports duration and position zero while opening a stream.
+        guard current.isFinite, current > 0 else { return }
+        progress.record(current)
+        guard progress.watched > 0 else { return }
+        if let media = pendingHistory {
+            pendingHistory = nil
+            LibraryManager.shared.addToHistory(media: media)
         }
         
         if let mediaId = self.activePlayerMediaId {
@@ -124,13 +113,17 @@ public class AppStateManager: ObservableObject {
             if now.timeIntervalSince(lastSyncTime) >= 10.0 {
                 lastSyncTime = now
                 
-                Task {
-                    await CUBClient.shared.updateTimeline(mediaId: mediaId, time: current, duration: total)
+                if !isSeries {
+                    Task {
+                        do { try await CUBClient.shared.updateTimeline(mediaId: mediaId, time: current, duration: total) }
+                        catch { LogManager.shared.log(serviceId: "system", text: "CUB timeline sync failed", isError: true) }
+                    }
                 }
-                
-                let progressPct = total > 0 ? (current / total) * 100 : 0
+                let progressPct = total > 0 ? min(Double(progress.watched) / total * 100, 100) : 0
+                guard !isSeries || episodeID != nil else { return }
+                let episode = episodeID
                 Task {
-                    await TraktClient.shared.scrobbleProgress(mediaId: mediaId, progress: progressPct)
+                    await TraktClient.shared.scrobbleProgress(mediaId: mediaId, episodeID: episode, progress: progressPct)
                 }
             }
         }
@@ -143,7 +136,8 @@ public class AppStateManager: ObservableObject {
             let progressPct = duration > 0 ? (current / duration) : 0.0
             
             // If they watched 90% or more of the movie, and it is a Kinorium movie
-            if let kinoriumID = activePlayerKinoriumID, progressPct >= 0.90 {
+            if let kinoriumID = activePlayerKinoriumID, !isSeries, progress.completed(duration),
+               !kinoriumSession.isEmpty, kinoriumSession == SettingsManager.shared.settings.kinoriumToken {
                 let title = activePlayerTitle
                 
                 // Automatically mark as watched on Kinorium
@@ -166,12 +160,16 @@ public class AppStateManager: ObservableObject {
                 self.kinoriumRatingTarget = KinoriumRatingTarget(kinoriumID: kinoriumID, title: title)
             }
             
-            if let mediaId = activePlayerMediaId {
+            if let mediaId = activePlayerMediaId, pendingHistory == nil, progressPct.isFinite, progressPct > 0, !isSeries || episodeID != nil {
+                let episode = episodeID
+                let percent = min(Double(progress.watched) / duration * 100, 100)
                 Task {
-                    await TraktClient.shared.scrobbleStop(mediaId: mediaId, progress: 100.0)
+                    await TraktClient.shared.scrobbleStop(mediaId: mediaId, episodeID: episode, progress: percent)
                 }
             }
             player.destroy()
+            kinoriumSession = ""
+            self.pendingHistory = nil
             self.activePlayer = nil
             self.activePlayerMediaId = nil
             self.activePlayerKinoriumID = nil

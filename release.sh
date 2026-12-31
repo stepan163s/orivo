@@ -1,46 +1,67 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-echo "=== Step 1: Generating Sparkle signature for Orivo.dmg ==="
-SIGN_OUTPUT=$(.build/artifacts/sparkle/Sparkle/bin/sign_update Orivo.dmg)
-
-ED_SIGNATURE=$(echo "$SIGN_OUTPUT" | grep -o 'sparkle:edSignature="[^"]*"' | cut -d'"' -f2)
-FILE_LENGTH=$(echo "$SIGN_OUTPUT" | grep -o 'length="[^"]*"' | cut -d'"' -f2)
-
-if [ -z "$ED_SIGNATURE" ] || [ -z "$FILE_LENGTH" ]; then
-    echo "Error: Failed to get signature or length from Sparkle tool."
-    echo "Output was: $SIGN_OUTPUT"
-    exit 1
+# ./release.sh VERSION NOTES.md [--publish]
+# No remote writes without --publish. Existing tags and releases are immutable here.
+cd "$(dirname "$0")"
+version=$(cat VERSION)
+[[ $# -ge 2 && $# -le 3 && "$1" == "$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -s "$2" ]] || {
+    echo 'Usage: ./release.sh <version matching VERSION> <notes file> [--publish]' >&2
+    exit 2
+}
+[[ -z "${3:-}" || "$3" == --publish ]] || exit 2
+tag="v$version"
+repo=stepan163s/orivo
+[[ -z "$(git status --porcelain --untracked-files=normal)" ]] || { echo 'Commit changes before release' >&2; exit 1; }
+[[ "$(git branch --show-current)" == main ]]
+head=$(git rev-parse HEAD)
+if [[ "${3:-}" == --publish ]]; then
+    [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$head" ]] || {
+        echo 'Push the reviewed commit before publishing' >&2
+        exit 1
+    }
 fi
+tags=$(git ls-remote --tags --refs origin)
+printf '%s\n' "$tags" | python3 -c '
+import sys,re
+v=lambda a:tuple(map(int,a.split(".")))
+if any(v(x)>=v(sys.argv[1]) for x in re.findall(r"refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$",sys.stdin.read(),re.M)):
+    sys.exit("Version must exceed every existing tag")
+' "$version"
+if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then exit 1; fi
 
-echo "Signature: $ED_SIGNATURE"
-echo "Length: $FILE_LENGTH"
-
-echo "=== Step 2: Updating appcast.xml ==="
-FILE_LENGTH="$FILE_LENGTH" ED_SIGNATURE="$ED_SIGNATURE" python3 -c "
-import os, re
-file_length = os.environ['FILE_LENGTH']
-ed_signature = os.environ['ED_SIGNATURE']
-with open('appcast.xml', 'r') as f:
-    content = f.read()
-
-new_enclosure = f'<enclosure url=\"https://github.com/stepan163s/orivo/releases/download/v1.1.2/Orivo.dmg\" sparkle:version=\"1.1.2\" sparkle:shortVersionString=\"1.1.2\" length=\"{file_length}\" type=\"application/octet-stream\" sparkle:edSignature=\"{ed_signature}\" />'
-content = re.sub(r'<enclosure url=\"https://github.com/stepan163s/orivo/releases/download/v1.1.2/Orivo.dmg\".*?/>', new_enclosure, content)
-
-with open('appcast.xml', 'w') as f:
-    f.write(content)
-"
-
-echo "=== Step 3: Committing and pushing to GitHub ==="
-git add appcast.xml build.sh Sources/Orivo/Core/Settings/KeychainHelper.swift
-git commit -m "chore: release v1.1.2 (removed Keychain prompt)" || true
-git push origin main
-
-echo "=== Step 4: Creating GitHub Release v1.1.2 ==="
-# Delete old v1.1.2 release if exists to overwrite it
-gh release delete v1.1.2 -y || true
-git push --delete origin v1.1.2 || true
-git tag -d v1.1.2 || true
-gh release create v1.1.2 Orivo.dmg --title "v1.1.2" --notes "Release v1.1.2: Improved application security, updated encryption for settings and keys, resolved TorrServer player freezes, and optimized network stability."
-
-echo "=== Done! Release v1.1.2 created successfully! ==="
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+swift test -c release
+./package.sh
+codesign --verify --deep --strict Orivo.app
+swiftc Sources/Orivo/UI/Library/LampaResources.swift Tests/LampaSmoke.swift -o .build/check-lampa
+.build/check-lampa Orivo.app
+minimum=$(plutil -extract LSMinimumSystemVersion raw Orivo.app/Contents/Info.plist)
+signer=.build/artifacts/sparkle/Sparkle/bin/sign_update
+signature=$("$signer" -p Orivo.dmg)
+"$signer" --verify Orivo.dmg "$signature"
+python3 - "$version" "$minimum" "$signature" "$2" <<'PY'
+import sys, pathlib, xml.etree.ElementTree as ET, email.utils
+version, minimum, signature, notes=sys.argv[1:]
+ns="http://www.andymatuschak.org/xml-namespaces/sparkle"
+ET.register_namespace("sparkle",ns)
+sp="{"+ns+"}"
+feed=ET.parse("appcast.xml")
+channel=feed.find("channel")
+item=ET.Element("item")
+channel.insert(0,item)
+ET.SubElement(item,"title").text="Orivo "+version
+ET.SubElement(item,"pubDate").text=email.utils.formatdate(usegmt=True)
+ET.SubElement(item,sp+"minimumSystemVersion").text=minimum
+ET.SubElement(item,"description").text=pathlib.Path(notes).read_text()
+ET.SubElement(item,"enclosure",{"url":f"https://github.com/stepan163s/orivo/releases/download/v{version}/Orivo.dmg",sp+"version":version,sp+"shortVersionString":version,sp+"edSignature":signature,"type":"application/octet-stream","length":str(pathlib.Path("Orivo.dmg").stat().st_size)})
+ET.indent(feed)
+feed.write(".build/appcast.xml", encoding="utf-8", xml_declaration=True)
+PY
+[[ "${3:-}" == --publish ]] || { echo 'Verified locally. Nothing published.'; exit 0; }
+[[ "$(git rev-parse HEAD)" == "$head" && -z "$(git status --porcelain)" ]]
+gh release create "$tag" Orivo.dmg -R "$repo" --target "$head" --title "Orivo $version · macOS $minimum+" --notes-file "$2"
+curl -fsSL --retry 3 "https://github.com/$repo/releases/download/$tag/Orivo.dmg" | cmp - Orivo.dmg
+cp .build/appcast.xml appcast.xml
+git commit --only -m "Publish Sparkle feed for $tag" -- appcast.xml
+git push origin HEAD:main

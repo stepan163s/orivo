@@ -23,6 +23,7 @@ public struct CUBBookmarkItem: Codable, Sendable {
 
 public struct CUBTimelineItem: Codable, Sendable {
     public let id: Int               // TMDB ID
+    public let type: String?
     public let time: Double
     public let duration: Double
 }
@@ -56,7 +57,7 @@ public final class CUBClient: Sendable {
     
     /// Requests a new 6-digit device link PIN code
     public func requestPairingCode() async throws -> CUBPairingResponse {
-        let url = URL(string: "\(baseURL)/device/code")!
+        guard let url = URL(string: "\(baseURL)/device/code") else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -76,7 +77,7 @@ public final class CUBClient: Sendable {
     
     /// Polls CUB token status for authorization progress
     public func pollPairingStatus(deviceCode: String) async throws -> CUBTokenResponse {
-        let url = URL(string: "\(baseURL)/device/token")!
+        guard let url = URL(string: "\(baseURL)/device/token") else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -99,7 +100,7 @@ public final class CUBClient: Sendable {
         let settings = SettingsManager.shared.settings
         guard !settings.cubToken.isEmpty else { return [] }
         
-        let url = URL(string: "\(baseURL)/bookmarks/all")!
+        guard let url = URL(string: "\(baseURL)/bookmarks/all") else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         for (key, val) in getHeaders() {
@@ -108,9 +109,9 @@ public final class CUBClient: Sendable {
         
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            return []
+            throw URLError(.badServerResponse)
         }
-        return (try? JSONDecoder().decode([CUBBookmarkItem].self, from: data)) ?? []
+        return try JSONDecoder().decode([CUBBookmarkItem].self, from: data)
     }
     
     /// Fetch watch progression timeline history from CUB
@@ -118,7 +119,7 @@ public final class CUBClient: Sendable {
         let settings = SettingsManager.shared.settings
         guard !settings.cubToken.isEmpty else { return [] }
         
-        let url = URL(string: "\(baseURL)/timeline/all")!
+        guard let url = URL(string: "\(baseURL)/timeline/all") else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         for (key, val) in getHeaders() {
@@ -127,17 +128,17 @@ public final class CUBClient: Sendable {
         
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            return []
+            throw URLError(.badServerResponse)
         }
-        return (try? JSONDecoder().decode([CUBTimelineItem].self, from: data)) ?? []
+        return try JSONDecoder().decode([CUBTimelineItem].self, from: data)
     }
     
     /// Update watch progression progress code on CUB servers
-    public func updateTimeline(mediaId: Int, time: Double, duration: Double) async {
+    public func updateTimeline(mediaId: Int, time: Double, duration: Double) async throws {
         let settings = SettingsManager.shared.settings
         guard !settings.cubToken.isEmpty else { return }
         
-        let url = URL(string: "\(baseURL)/timeline/update")!
+        guard let url = URL(string: "\(baseURL)/timeline/update") else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         for (key, val) in getHeaders() {
@@ -149,8 +150,9 @@ public final class CUBClient: Sendable {
             "time": time,
             "duration": duration
         ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         
-        _ = try? await URLSession.shared.data(for: request)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
     }
 }

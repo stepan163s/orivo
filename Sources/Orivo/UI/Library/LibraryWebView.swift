@@ -221,13 +221,18 @@ public struct LibraryWebView: NSViewRepresentable {
         if settings.useExternalServers, !settings.externalLampaURL.isEmpty, let extURL = URL(string: settings.externalLampaURL) {
             LogManager.shared.log(serviceId: "system", text: "LibraryWebView: Loading external Lampa URL: \(extURL)")
             webView.load(URLRequest(url: extURL))
+        } else if let localHTML = LampaResources.indexURL() {
+            webView.loadFileURL(localHTML, allowingReadAccessTo: localHTML.deletingLastPathComponent())
         } else {
-            if let localHTML = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "Lampa") {
-                webView.loadFileURL(localHTML, allowingReadAccessTo: localHTML.deletingLastPathComponent())
-            } else {
-                AppPerfTracker.shared.stop("Lampa Asset Loading")
-                LogManager.shared.log(serviceId: "system", text: "LibraryWebView error: Failed to find local Lampa index.html in resources bundle", isError: true)
-            }
+            LogManager.shared.log(serviceId: "system", text: "LibraryWebView: Local Lampa resources missing or incomplete", isError: true)
+            webView.loadHTMLString("""
+                <!doctype html><html lang="ru"><meta charset="utf-8">
+                <style>body{background:#1d1f20;color:white;font:16px -apple-system;padding:40px}</style>
+                <h2>Не удалось открыть Lampa</h2>
+                <p>В приложении отсутствуют или повреждены файлы Lampa.</p>
+                <p>Выберите нативный интерфейс в настройках Orivo или переустановите приложение.</p>
+                </html>
+                """, baseURL: nil)
         }
         
         return webView

@@ -2,10 +2,18 @@
 set -e
 
 echo "=== Building Orivo in Release mode ==="
+# The standalone Command Line Tools may lack the SwiftUI macro plugin.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ "$(xcode-select -p)" = /Library/Developer/CommandLineTools ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+VERSION="$(cat VERSION)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
 
 echo "=== Packaging Orivo.app ==="
-APP_DIR="Orivo.app"
+STAGING="$(mktemp -d .build/orivo-package.XXXXXX)"
+APP_DIR="$STAGING/Orivo.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -16,7 +24,19 @@ mkdir -p "$RESOURCES_DIR"
 mkdir -p "$FRAMEWORKS_DIR"
 
 # Copy binary
-cp ".build/release/Orivo" "$MACOS_DIR/Orivo"
+cp "$BIN_DIR/Orivo" "$MACOS_DIR/Orivo"
+
+# The installed app must work after SwiftPM's build directory disappears.
+LAMPA_SOURCE="Sources/Orivo/Resources/Lampa"
+LAMPA_DEST="$RESOURCES_DIR/Lampa"
+for asset in index.html app.min.js css/app.css vender/jquery/jquery.js; do
+    if [ ! -s "$LAMPA_SOURCE/$asset" ]; then
+        echo "Missing or empty Lampa resource: $asset" >&2
+        exit 1
+    fi
+done
+rsync -a --checksum --delete "$LAMPA_SOURCE/" "$LAMPA_DEST/"
+diff -qr "$LAMPA_SOURCE" "$LAMPA_DEST"
 
 MPV_DYLIB="${MPV_DYLIB:-}"
 if [ -z "$MPV_DYLIB" ]; then
@@ -98,7 +118,7 @@ rewrite_homebrew_dependencies() {
             /opt/homebrew/*|/usr/local/*)
                 local bundled_dependency="$FRAMEWORKS_DIR/$(basename "$dependency")"
                 if [ -f "$bundled_dependency" ]; then
-                    install_name_tool -change "$dependency" "@rpath/$(basename "$dependency")" "$target" || true
+                    install_name_tool -change "$dependency" "@rpath/$(basename "$dependency")" "$target"
                 fi
                 ;;
         esac
@@ -109,7 +129,7 @@ rewrite_homebrew_dependencies() {
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$MACOS_DIR/Orivo" || true
 
 for dylib in "$FRAMEWORKS_DIR"/*.dylib; do
-    install_name_tool -id "@rpath/$(basename "$dylib")" "$dylib" || true
+    install_name_tool -id "@rpath/$(basename "$dylib")" "$dylib"
     rewrite_homebrew_dependencies "$dylib"
 done
 rewrite_homebrew_dependencies "$MACOS_DIR/Orivo"
@@ -149,9 +169,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.2</string>
+    <string>VERSION_PLACEHOLDER</string>
     <key>CFBundleVersion</key>
-    <string>1.2.2</string>
+    <string>VERSION_PLACEHOLDER</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
@@ -175,7 +195,32 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
+# Derive the deployment floor from every packaged native library, including mpv dependencies.
+MIN_OS="$(python3 - "$MACOS_DIR/Orivo" "$FRAMEWORKS_DIR"/*.dylib "$FRAMEWORKS_DIR/Sparkle.framework/Sparkle" <<'PYOS'
+import re, subprocess, sys
+output = subprocess.check_output(["otool", "-l", *sys.argv[1:]], text=True)
+levels = re.findall(r"^\s*minos\s+([0-9.]+)", output, re.M)
+if not levels: raise SystemExit("Cannot determine macOS deployment floor")
+print(max(["13.0", *levels], key=lambda v:tuple(map(int,v.split(".")))))
+PYOS
+)"
+for key in CFBundleVersion CFBundleShortVersionString; do
+    plutil -replace "$key" -string "$VERSION" "$CONTENTS_DIR/Info.plist"
+done
+plutil -replace LSMinimumSystemVersion -string "$MIN_OS" "$CONTENTS_DIR/Info.plist"
+echo "Orivo $VERSION requires macOS $MIN_OS"
 echo "=== Code-signing Orivo.app ==="
-codesign --force --deep --sign - Orivo.app
+codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+rsync -a --checksum --delete "$APP_DIR/" Orivo.app/
+codesign --verify --deep --strict Orivo.app
+# Only discard this invocation's generated staging bundle after verification.
+python3 - "$STAGING" <<'PYREMOVE'
+from pathlib import Path
+import sys, shutil
+staging = Path(sys.argv[1])
+assert staging.parent == Path(".build") and staging.name.startswith("orivo-package.")
+shutil.rmtree(staging)
+PYREMOVE
 
 echo "=== Orivo.app created successfully! ==="

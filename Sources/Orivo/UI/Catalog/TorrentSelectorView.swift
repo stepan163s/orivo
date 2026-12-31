@@ -12,16 +12,18 @@ public struct BufferHash: Identifiable {
 public struct TorrentSelectorView: View {
     let query: String
     let title: String
-    let mediaId: Int?
-    let kinoriumId: String?
+    let media: TMDBMedia
     let targetEpisodeNumber: Int?
+    let season: Int?
     let onClose: () -> Void
     
-    public init(query: String, title: String, mediaId: Int? = nil, kinoriumId: String? = nil, targetEpisodeNumber: Int? = nil, onClose: @escaping () -> Void) {
+    public init(query: String, title: String, media: TMDBMedia, targetEpisodeNumber: Int? = nil, season: Int? = nil, episodeID: Int? = nil, onClose: @escaping () -> Void) {
         self.query = query
         self.title = title
-        self.mediaId = mediaId
-        self.kinoriumId = kinoriumId
+        self.season = season
+        var selection = media
+        selection.episodeID = episodeID
+        self.media = selection
         self.targetEpisodeNumber = targetEpisodeNumber
         self.onClose = onClose
     }
@@ -44,8 +46,7 @@ public struct TorrentSelectorView: View {
     @State private var activeBufferHash: BufferHash? = nil
     @State private var activeBufferFileIndex: Int = 0
     @State private var activeBufferFilename: String = ""
-    @State private var bufferingTorrentHash: String? = nil
-    @State private var bufferingTimer: Task<Void, Never>? = nil
+    @State private var selectionTask: Task<Void, Never>? = nil
     @State private var activeTorrentId: String? = nil
     
     public var body: some View {
@@ -66,7 +67,7 @@ public struct TorrentSelectorView: View {
             await performSearch()
         }
         .onDisappear {
-            bufferingTimer?.cancel()
+            selectionTask?.cancel()
         }
     }
     
@@ -304,16 +305,16 @@ public struct TorrentSelectorView: View {
                 fileIndex: activeBufferFileIndex,
                 filename: activeBufferFilename,
                 title: title,
-                mediaId: mediaId,
-                kinoriumId: kinoriumId,
+                media: media,
                 onClose: {
                     withAnimation {
                         activeBufferHash = nil
-                        bufferingTorrentHash = nil
+                        activeTorrentId = nil
                     }
-                    bufferingTimer?.cancel()
+                    selectionTask?.cancel()
                 }
             )
+            .id(buffer.id)
             .transition(.opacity)
             .zIndex(20)
         }
@@ -337,7 +338,7 @@ public struct TorrentSelectorView: View {
         errorMessage = nil
         do {
             let results: [JackettResult]
-            if let mediaId = mediaId, let preloadedTorrentTask = PreloadTracker.shared.getPreloadedTorrentTask(for: mediaId) {
+            if let preloadedTorrentTask = PreloadTracker.shared.getPreloadedTorrentTask(for: media.libraryKey) {
                 results = try await preloadedTorrentTask.value
             } else {
                 results = try await JackettClient.shared.search(query: query)
@@ -383,9 +384,12 @@ public struct TorrentSelectorView: View {
         isLoadingFiles = false
         errorMessage = nil
         
-        Task {
+        selectionTask?.cancel()
+        selectionTask = Task {
             do {
+                try Task.checkCancellation()
                 let addResponse = try await TorrServerClient.shared.addTorrent(link: targetLink, title: torrent.computedTitle)
+                try Task.checkCancellation()
                 let hash = addResponse.hash
                 LogManager.shared.log(serviceId: "system", text: "TorrentSelectorView: TorrServer added torrent, hash: \(hash)")
                 
@@ -396,9 +400,10 @@ public struct TorrentSelectorView: View {
                     LogManager.shared.log(serviceId: "system", text: "TorrentSelectorView: Torrent file list is empty. Starting DHT swarm metadata poll...")
                     
                     var attempts = 0
-                    let maxAttempts = 30 // Wait up to 30 seconds
+                    let maxAttempts = 30
+                    let deadline = ContinuousClock.now + .seconds(30)
                     
-                    while files.isEmpty && attempts < maxAttempts {
+                    while files.isEmpty && attempts < maxAttempts && ContinuousClock.now < deadline {
                         try await Task.sleep(nanoseconds: 1_000_000_000) // Sleep 1s
                         attempts += 1
                         
@@ -413,6 +418,7 @@ public struct TorrentSelectorView: View {
                     }
                 }
                 
+                try Task.checkCancellation()
                 if files.isEmpty {
                     await MainActor.run {
                         withAnimation {
@@ -439,15 +445,16 @@ public struct TorrentSelectorView: View {
                         }
                         self.errorMessage = "В раздаче не найдены поддерживаемые видеофайлы."
                     }
-                } else if videoFiles.count == 1 {
+                } else if videoFiles.count == 1 && targetEpisodeNumber == nil {
                     LogManager.shared.log(serviceId: "system", text: "TorrentSelectorView: Single video pack, auto play: \(videoFiles[0].filename)")
                     startBuffering(hash: hash, fileIndex: videoFiles[0].index, filename: videoFiles[0].filename)
                 } else {
                     // Try to auto-match the specific episode the user clicked
-                    let matchedFile: TorrServerFile? = targetEpisodeNumber.flatMap { epNum in
-                        videoFiles.first { fileMatchesEpisode(path: $0.path, episodeNum: epNum) }
+                    let matches = videoFiles.filter {
+                        EpisodeMatcher.matches($0.path, season: season, episode: targetEpisodeNumber)
                     }
-                    
+                    let matchedFile = matches.count == 1 ? matches.first : nil
+
                     if let matched = matchedFile {
                         LogManager.shared.log(serviceId: "system", text: "TorrentSelectorView: Auto-matched episode \(targetEpisodeNumber!): \(matched.filename)")
                         startBuffering(hash: hash, fileIndex: matched.index, filename: matched.filename)
@@ -466,10 +473,12 @@ public struct TorrentSelectorView: View {
                     }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     withAnimation {
                         self.activeTorrentId = nil
                     }
+                    guard !Task.isCancelled else { return }
                     let desc = error.localizedDescription
                     if desc.contains("connection was lost") || desc.contains("соединение разорвано") || desc.contains("Network connection lost") {
                         self.errorMessage = "Соединение разорвано. Возможно, сайт раздачи заблокирован вашим провайдером или требует VPN. Попробуйте выбрать раздачу со значком Magnet (они подключаются без скачивания файлов с сайта) или смените сеть."
@@ -487,52 +496,9 @@ public struct TorrentSelectorView: View {
         self.activeBufferFileIndex = fileIndex
         self.activeBufferFilename = filename
         
-        withAnimation {
-            self.bufferingTorrentHash = hash
-        }
-        
-        self.bufferingTimer?.cancel()
-        
-        let checkTask = Task {
-            var attempts = 0
-            while !Task.isCancelled {
-                do {
-                    let statusResponse = try await TorrServerClient.shared.getTorrentStatus(hash: hash)
-                    if statusResponse.status == 3 || statusResponse.bufferingProgress >= 1.0 {
-                        await MainActor.run {
-                            self.bufferingTimer?.cancel()
-                            withAnimation {
-                                self.activeTorrentId = nil
-                                self.bufferingTorrentHash = nil
-                                self.activeBufferHash = nil
-                            }
-                            let playURL = TorrServerClient.shared.getPlayURL(hash: hash, fileIndex: fileIndex, filename: filename)
-                            NotificationCenter.default.post(name: NSNotification.Name("CloseCatalogSheets"), object: nil)
-                            AppStateManager.shared.play(url: playURL, title: title, mediaId: mediaId, kinoriumID: kinoriumId)
-                        }
-                        break
-                    }
-                } catch {
-                    // Ignore errors during quick polling
-                }
-                
-                try? await Task.sleep(nanoseconds: 500_000_000) // Poll every 500ms
-                attempts += 1
-                
-                if attempts >= 2 && !Task.isCancelled && self.activeBufferHash == nil {
-                    await MainActor.run {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                            self.activeBufferHash = BufferHash(hash: hash)
-                        }
-                        self.bufferingTimer?.cancel()
-                    }
-                    break
-                }
-            }
-        }
-        self.bufferingTimer = checkTask
+        withAnimation { self.activeBufferHash = BufferHash(hash: hash) }
     }
-    
+
     // MARK: - Title Parsing and Filtering Helpers
     
     private struct ParsedTorrentInfo {
@@ -678,38 +644,7 @@ public struct TorrentSelectorView: View {
         }
     }
     
-    private func fileMatchesEpisode(path: String, episodeNum: Int) -> Bool {
-        let filename = (path as NSString).lastPathComponent.lowercased()
-        
-        // 1. SxxExx format: s01e01, s01.01, s01-01, s01_01
-        let sPattern = "s\\d+[.\\-_]?e?(\\d+)"
-        if let regex = try? NSRegularExpression(pattern: sPattern),
-           let match = regex.firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
-           let range = Range(match.range(at: 1), in: filename),
-           let num = Int(filename[range]), num == episodeNum {
-            return true
-        }
-        
-        // 2. Standalone ep/e prefix: e01, ep01, ep_01
-        let ePattern = "(?:^|[^s])(?:ep_?|e)(\\d+)\\b"
-        if let regex = try? NSRegularExpression(pattern: ePattern),
-           let match = regex.firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
-           let range = Range(match.range(at: 1), in: filename),
-           let num = Int(filename[range]), num == episodeNum {
-            return true
-        }
-        
-        // 3. NxNN format: 1x01
-        let xPattern = "\\d+x(\\d+)"
-        if let regex = try? NSRegularExpression(pattern: xPattern),
-           let match = regex.firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
-           let range = Range(match.range(at: 1), in: filename),
-           let num = Int(filename[range]), num == episodeNum {
-            return true
-        }
-        
-        return false
-    }
+
 }
 
 struct TorrentRowPeersView: View {

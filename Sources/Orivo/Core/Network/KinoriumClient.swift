@@ -53,20 +53,6 @@ public final class KinoriumClient: ObservableObject {
             session = URLSession(configuration: configuration)
             LogManager.shared.log(serviceId: "system", text: "KinoriumClient: initialized proxy-bypass URLSession")
             
-            // Log the actual outbound IP of the bypassed session
-            Task {
-                do {
-                    if let ipURL = URL(string: "https://api.ipify.org?format=json") {
-                        let (data, _) = try await session.data(from: ipURL)
-                        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let ip = json["ip"] as? String {
-                            LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Bypassed session outbound IP = \(ip)")
-                        }
-                    }
-                } catch {
-                    LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Failed to fetch bypassed IP: \(error.localizedDescription)")
-                }
-            }
         } else {
             session = URLSession.shared
         }
@@ -169,9 +155,15 @@ public final class KinoriumClient: ObservableObject {
         try Task.checkCancellation()
         guard SettingsManager.shared.settings.kinoriumToken == previous else { throw CancellationError() }
         checkID = UUID()
+        let oldEmail = SettingsManager.shared.settings.kinoriumEmail
         SettingsManager.shared.settings.kinoriumToken = cookies
         SettingsManager.shared.settings.kinoriumEmail = email
         SettingsManager.shared.saveSettings()
+        if SettingsManager.shared.storageError != nil {
+            SettingsManager.shared.settings.kinoriumToken = previous
+            SettingsManager.shared.settings.kinoriumEmail = oldEmail
+            throw CocoaError(.fileWriteNoPermission)
+        }
         sessionState = .authenticated
     }
 
@@ -211,13 +203,11 @@ public final class KinoriumClient: ObservableObject {
         allItems.append(contentsOf: queryItems)
         
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
-        components.queryItems = allItems
-        
-        guard let encodedQuery = components.percentEncodedQuery else {
-            throw NSError(domain: "KinoriumClient", code: -3, userInfo: [NSLocalizedDescriptionKey: "Не удалось собрать параметры запроса Кинориум"])
-        }
-        
-        let canonicalQuery = canonicalize(encodedQuery: encodedQuery)
+        let canonicalQuery = try allItems.map { item in
+            let name = try Self.queryComponent(item.name)
+            let value = try Self.queryComponent(item.value ?? "")
+            return "\(name)=\(value)"
+        }.joined(separator: "&")
         let key = sign(canonicalQuery: canonicalQuery)
         components.percentEncodedQuery = "\(canonicalQuery)&key=\(key)"
         
@@ -246,36 +236,50 @@ public final class KinoriumClient: ObservableObject {
         return lists
     }
 
-    public func fetchFutureWatchlist(page: Int = 1, perPage: Int = 50) async throws -> [KinoriumWatchItem] {
+    public func fetchFutureWatchlist(perPage: Int = 50) async throws -> [KinoriumWatchItem] {
         let cookieHeader = try await validSessionCookieHeader()
         let lists = try await fetchLists(cookieHeader: cookieHeader)
         guard cookieHeader == SettingsManager.shared.settings.kinoriumToken else { throw CancellationError() }
         sessionState = .authenticated
         guard let futureList = lists.first(where: { ($0["special"] as? String) == "future" || ($0["title"] as? String) == "Буду смотреть" }),
               let listID = firstString(in: futureList, keys: ["ulist_id"]) else {
-            return []
+            throw URLError(.cannotParseResponse)
         }
         
-        let listObjectJSON = try await getJSON(
-            method: "getUListObj",
-            queryItems: [
-                URLQueryItem(name: "ulist_id", value: listID),
-                URLQueryItem(name: "page", value: "\(page)"),
-                URLQueryItem(name: "perpage", value: "\(perPage)")
-            ],
-            cookieHeader: cookieHeader
-        )
-        
-        guard cookieHeader == SettingsManager.shared.settings.kinoriumToken else { throw CancellationError() }
-        let listObjectData = try requireSuccess(listObjectJSON)
-        return extractWatchItems(from: listObjectData)
+        var pages = WatchlistPages()
+        for page in 1...1000 {
+            try Task.checkCancellation()
+            let listObjectJSON = try await getJSON(
+                method: "getUListObj",
+                queryItems: [
+                    URLQueryItem(name: "ulist_id", value: listID),
+                    URLQueryItem(name: "page", value: "\(page)"),
+                    URLQueryItem(name: "perpage", value: "\(perPage)")
+                ],
+                cookieHeader: cookieHeader
+            )
+
+            guard cookieHeader == SettingsManager.shared.settings.kinoriumToken else { throw CancellationError() }
+            let listObjectData = try requireSuccess(listObjectJSON)
+            let batch = try extractWatchItems(from: listObjectData, listID: listID)
+            let count = firstString(in: listObjectData, keys: ["cnt_obj"]).flatMap(Int.init)
+            let more = (listObjectData["hasMore"] ?? listObjectData["has_more"]) as? Bool
+            if try pages.append(batch, pageSize: perPage, count: count, more: more) { return pages.items }
+        }
+        throw URLError(.dataLengthExceedsMaximum)
     }
     
-    private func canonicalize(encodedQuery: String) -> String {
-        encodedQuery
-            .replacingOccurrences(of: "+", with: "%20")
-            .replacingOccurrences(of: "%2F", with: "/")
-            .replacingOccurrences(of: "%3F", with: "?")
+    // Match kinorium-api's URL encoding. URLComponents leaves punctuation such as
+    // ":" unescaped and cannot distinguish a literal "+" from a form-space here.
+    private static let queryCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/?"
+    )
+
+    private static func queryComponent(_ value: String) throws -> String {
+        guard let encoded = value.addingPercentEncoding(withAllowedCharacters: queryCharacters) else {
+            throw URLError(.badURL)
+        }
+        return encoded
     }
     
     private func sign(canonicalQuery: String) -> String {
@@ -322,11 +326,12 @@ public final class KinoriumClient: ObservableObject {
         return json
     }
 
-    private func requireSuccess(_ json: [String: Any]) throws -> [String: Any] {
+    func requireSuccess(_ json: [String: Any]) throws -> [String: Any] {
         if let keyOK = json["key"] as? Bool, !keyOK {
             throw NSError(domain: "KinoriumClient", code: -8, userInfo: [NSLocalizedDescriptionKey: "Кинориум отклонил подпись запроса"])
         }
-        if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
+        guard let resultCode = json["resultCode"] as? Int else { throw URLError(.cannotParseResponse) }
+        if resultCode != 0 {
             let msg = json["resultMessage"] as? String ?? "Ошибка API Кинориум"
             throw NSError(domain: "KinoriumClient", code: resultCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
@@ -362,43 +367,33 @@ public final class KinoriumClient: ObservableObject {
         }
     }
     
-    private func extractWatchItems(from data: [String: Any]) -> [KinoriumWatchItem] {
-        let candidateKeys = ["movie", "movies", "items", "objects", "obj", "list", "results", "ulist_obj", "ulistObj"]
-        for key in candidateKeys {
-            if let items = data[key] as? [[String: Any]] {
-                let parsed = items.compactMap(parseWatchItem)
-                if !parsed.isEmpty {
-                    return parsed
-                }
-            }
+    func extractWatchItems(from data: [String: Any], listID: String) throws -> [KinoriumWatchItem] {
+        // Empty lists omit "list". Other arrays contain filters and list metadata.
+        guard firstString(in: data, keys: ["ulist_id"]) == listID else {
+            throw URLError(.cannotParseResponse)
         }
-        
-        for value in data.values {
-            if let items = value as? [[String: Any]] {
-                let parsed = items.compactMap(parseWatchItem)
-                if !parsed.isEmpty {
-                    return parsed
-                }
+        guard let value = data["list"], !(value is NSNull) else {
+            if let count = firstString(in: data, keys: ["cnt_obj", "cnt"]), (Int(count) ?? 0) > 0 {
+                throw URLError(.cannotParseResponse)
             }
+            return []
         }
-        
-        return []
+        guard let rows = value as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+        var seen = Set<String>()
+        let items = rows.compactMap(parseWatchItem).filter { seen.insert($0.id).inserted }
+        guard rows.isEmpty || !items.isEmpty else { throw URLError(.cannotParseResponse) }
+        return items
     }
-    
+
     private func parseWatchItem(_ rawItem: [String: Any]) -> KinoriumWatchItem? {
-        LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Parsing raw watch item: \(rawItem)")
-        
         let item = (rawItem["movie"] as? [String: Any]) ?? (rawItem["obj"] as? [String: Any]) ?? rawItem
         let title = firstString(in: item, keys: ["title", "name", "name_ru", "name_original", "original_title", "movie_title"])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let title, !title.isEmpty, title != "Буду смотреть", title != "Избранное" else {
-            return nil
-        }
-        
-        let id = firstString(in: item, keys: ["movie_id", "id", "obj_id", "kinorium_id"])
-            ?? firstString(in: rawItem, keys: ["movie_id", "id", "obj_id", "kinorium_id"])
-            ?? title
-            
+        let keys = ["movie_id", "kinorium_id", "id", "obj_id"]
+        guard let title, !title.isEmpty,
+              let id = firstString(in: item, keys: keys) ?? firstString(in: rawItem, keys: keys),
+              (Int(id) ?? 0) > 0 else { return nil }
+
         var poster: String? = nil
         if let posterValue = item["poster"] ?? rawItem["poster"] {
             if let posterStr = posterValue as? String {
@@ -428,12 +423,12 @@ public final class KinoriumClient: ObservableObject {
         }
         
         return KinoriumWatchItem(
-            id: "\(id)-\(title)",
+            id: id,
             title: title,
-            originalTitle: firstString(in: item, keys: ["name_original", "original_title", "title_en"]),
-            year: firstString(in: item, keys: ["year", "production_year", "date"]),
+            originalTitle: firstString(in: item, keys: ["name_orig", "name_original", "original_title", "title_en"]),
+            year: firstString(in: item, keys: ["year", "year_serial_b", "production_year", "date"]),
             posterURL: posterURL,
-            kinoriumID: firstString(in: item, keys: ["movie_id", "kinorium_id", "id"]),
+            kinoriumID: id,
             objectType: firstString(in: item, keys: ["obj_type", "type"])
         )
     }
@@ -454,142 +449,133 @@ public final class KinoriumClient: ObservableObject {
     }
     
     public enum KinoriumStatus: String, Sendable {
-        case watched = "watched"
-        case watching = "watching"
+        case watched = "done"
         case future = "future"
     }
     
-    public func setMovieStatus(
-        movieID: String,
-        status: KinoriumStatus,
-        rating: Int? = nil,
-        comment: String? = nil
-    ) async throws {
-        let cookieHeader = try await validSessionCookieHeader()
-        
-        var queryItems = [
+    enum PublicationResult {
+        case confirmed, unconfirmed
+    }
+
+    func publishRating(movieID: String, rating: Int, comment: String) async throws -> PublicationResult {
+        let text = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...10).contains(rating), text.count <= 280 else { throw URLError(.badURL) }
+        let cookie = try await validSessionCookieHeader()
+        let profile = try requireSuccess(await getJSON(method: "getUserInfo", queryItems: [
+            URLQueryItem(name: "user_id", value: "0")
+        ], cookieHeader: cookie))
+        guard let userID = firstString(in: profile, keys: ["user_id"]), (Int(userID) ?? 0) > 0,
+              SettingsManager.shared.settings.kinoriumToken == cookie else { throw SessionError.needsLogin }
+        let request = try statusRequest(movieID: movieID, status: .watched, rating: rating, comment: text, cookie: cookie)
+        do {
+            try await sendStatus(request, cookie: cookie)
+        } catch is URLError {
+            // A lost response doesn't imply that the server discarded the post.
+        }
+        for attempt in 0...1 {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(1)) }
+            guard SettingsManager.shared.settings.kinoriumToken == cookie else { break }
+            if let events = try? await userEvents(movieID: movieID, userID: userID, cookie: cookie),
+               let event = events.first, confirmsRating(event, rating: rating, comment: text) {
+                return .confirmed
+            }
+        }
+        return .unconfirmed
+    }
+
+    private func confirmsRating(_ event: [String: Any], rating: Int, comment: String) -> Bool {
+        guard firstString(in: event, keys: ["rating"]) == String(rating) else { return false }
+        if comment.isEmpty { return true }
+        guard let published = event["comment"] as? String else { return false }
+        // Kinorium typesets submitted text with nonbreaking spaces.
+        return published.split(whereSeparator: \.isWhitespace) == comment.split(whereSeparator: \.isWhitespace)
+    }
+
+    private func userEvents(movieID: String, userID: String, cookie: String) async throws -> [[String: Any]] {
+        let data = try requireSuccess(await getJSON(method: "getStatusList", queryItems: [
             URLQueryItem(name: "movie_id", value: movieID),
-            URLQueryItem(name: "status", value: status.rawValue),
-            URLQueryItem(name: "isNow", value: "1")
+            URLQueryItem(name: "user_id", value: userID),
+            URLQueryItem(name: "type", value: "self"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "perpage", value: "10")
+        ], cookieHeader: cookie))
+        return (data["list"] as? [[String: Any]] ?? []).compactMap { row in
+            guard let user = row["user"] as? [String: Any], let movie = row["movie"] as? [String: Any],
+                  firstString(in: user, keys: ["user_id"]) == userID,
+                  firstString(in: movie, keys: ["movie_id"]) == movieID else { return nil }
+            return row["event"] as? [String: Any]
+        }
+    }
+
+    public func setMovieStatus(movieID: String, status: KinoriumStatus) async throws {
+        let cookie = try await validSessionCookieHeader()
+        let request = try statusRequest(movieID: movieID, status: status, cookie: cookie)
+        try await sendStatus(request, cookie: cookie)
+    }
+
+    private func statusRequest(movieID: String, status: KinoriumStatus, rating: Int? = nil,
+                               comment: String = "", cookie: String) throws -> URLRequest {
+        guard (Int(movieID) ?? 0) > 0 else { throw URLError(.badURL) }
+        var fields = [
+            URLQueryItem(name: "movie_id", value: movieID),
+            URLQueryItem(name: "status", value: status.rawValue)
         ]
-        
-        if let rating = rating {
-            queryItems.append(URLQueryItem(name: "rating", value: "\(rating)"))
-        }
-        
-        if let comment = comment, !comment.isEmpty {
-            queryItems.append(URLQueryItem(name: "comment", value: comment))
-        }
-        
-        let url = try signedURL(method: "setMovieStatus", queryItems: queryItems)
-        var request = URLRequest(url: url)
+        if let rating { fields.append(URLQueryItem(name: "rating", value: String(rating))) }
+        if !comment.isEmpty { fields.append(URLQueryItem(name: "comment", value: comment)) }
+        var request = URLRequest(url: try signedURL(method: "setMovieStatus"))
         request.httpMethod = "POST"
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.httpShouldHandleCookies = false
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 15
-        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        
-        var components = URLComponents()
-        components.queryItems = queryItems
-        request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        
+        request.timeoutInterval = 15
+        var form = URLComponents()
+        form.queryItems = fields
+        request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        return request
+    }
+
+    private func sendStatus(_ request: URLRequest, cookie: String) async throws {
         let (data, response) = try await session.data(for: request)
-        let json = try await sessionResponse(data, response, cookieHeader: cookieHeader)
+        let json = try await sessionResponse(data, response, cookieHeader: cookie)
         _ = try requireSuccess(json)
     }
 
-    public func searchMovieID(title: String, year: String?) async -> String? {
-        do {
-            let json = try await getJSON(
-                method: "getSearchMovie",
-                queryItems: [
-                    URLQueryItem(name: "str", value: title),
-                    URLQueryItem(name: "page", value: "1"),
-                    URLQueryItem(name: "perpage", value: "20")
-                ],
-                cookieHeader: try await validSessionCookieHeader()
-            )
-            
-            LogManager.shared.log(serviceId: "system", text: "KinoriumClient: searchMovieID raw response keys: \(json.keys)")
-            if let resultCode = json["resultCode"] as? Int, resultCode != 0 {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: getSearchMovie returned API error \(resultCode): \(json["resultMessage"] ?? "")", isError: true)
-                return nil
-            }
-            
-            if let rawData = json["data"] {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: raw data contents: \(rawData)")
-            }
-            
-            guard let data = json["data"] as? [String: Any] else {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Failed to extract data dictionary from response", isError: true)
-                return nil
-            }
-            
-            let candidateKeys = ["items", "list", "movies", "results", "objects"]
-            var items: [Any] = []
-            for key in candidateKeys {
-                if let found = data[key] as? [Any] {
-                    items = found
-                    LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Extracted items using key '\(key)'")
-                    break
-                }
-            }
-            
-            if items.isEmpty {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Failed to find any items array using candidate keys", isError: true)
-                return nil
-            }
-            
-            LogManager.shared.log(serviceId: "system", text: "KinoriumClient: Found \(items.count) search items for query '\(title)'")
-            let cleanTitle = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            
-            for rawItem in items {
-                guard let item = rawItem as? [String: Any] else { continue }
-                let mixtype = item["mixtype"] as? String ?? ""
-                let itemId = firstString(in: item, keys: ["id", "movie_id"]) ?? "nil"
-                let itemTitle = firstString(in: item, keys: ["name", "title"])?.lowercased() ?? ""
-                let itemOrigTitle = firstString(in: item, keys: ["name_orig", "original_title"])?.lowercased() ?? ""
-                let itemYear = firstString(in: item, keys: ["year", "year_serial_b"]) ?? ""
-                
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: checking item '\(itemTitle)' / '\(itemOrigTitle)' (\(itemYear)), mixtype: \(mixtype), id: \(itemId)")
-                
-                guard mixtype == "movie" || mixtype == "season" else { continue }
-                
-                let matchesTitle = itemTitle == cleanTitle || itemOrigTitle == cleanTitle || cleanTitle.contains(itemTitle) || itemTitle.contains(cleanTitle)
-                
-                if matchesTitle {
-                    if let year = year, !year.isEmpty, !itemYear.isEmpty {
-                        if itemYear.contains(year) || year.contains(itemYear) {
-                            LogManager.shared.log(serviceId: "system", text: "KinoriumClient: matched item by title and year: \(itemId)")
-                            return itemId
-                        }
-                    } else {
-                        LogManager.shared.log(serviceId: "system", text: "KinoriumClient: matched item by title: \(itemId)")
-                        return itemId
-                    }
-                }
-            }
-            
-            // Fallback: return the first movie/season item if no exact match
-            let dictItems = items.compactMap { $0 as? [String: Any] }
-            if let firstMatch = dictItems.first(where: { ($0["mixtype"] as? String) == "movie" || ($0["mixtype"] as? String) == "season" }) {
-                let firstId = firstString(in: firstMatch, keys: ["id", "movie_id"])
-                LogManager.shared.log(serviceId: "system", text: "KinoriumClient: fallback to first match item id: \(firstId ?? "nil")")
-                return firstId
-            }
-            
-            return nil
-        } catch {
-            LogManager.shared.log(serviceId: "system", text: "KinoriumClient: searchMovieID failed: \(error.localizedDescription)", isError: true)
-            return nil
+    func resolveMovieID(title: String, year: String?, originalTitle: String? = nil) async throws -> String? {
+        let cookie = try await validSessionCookieHeader()
+        let names = [title, originalTitle].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "Unknown Title" }
+        var searched = Set<String>()
+        for name in names where searched.insert(name.lowercased()).inserted {
+            let data = try requireSuccess(await getJSON(method: "getSearchMovie", queryItems: [
+                URLQueryItem(name: "str", value: name),
+                URLQueryItem(name: "page", value: "1"),
+                URLQueryItem(name: "perpage", value: "20")
+            ], cookieHeader: cookie))
+            let rows = data["list"] as? [[String: Any]] ?? []
+            let matches = Set(rows.compactMap { row -> String? in
+                guard let type = row["mixtype"] as? String, ["movie", "season"].contains(type),
+                      let id = firstString(in: row, keys: ["id", "movie_id"]), (Int(id) ?? 0) > 0 else { return nil }
+                if let year, !year.isEmpty, firstString(in: row, keys: ["year", "year_serial_b"]) != year { return nil }
+                let titles = ["name", "name_orig", "title", "original_title"].compactMap { row[$0] as? String }
+                return titles.contains { candidate in
+                    names.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+                } ? id : nil
+            })
+            if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
         }
+        return nil
     }
-    
+
+    public func searchMovieID(title: String, year: String?) async -> String? {
+        try? await resolveMovieID(title: title, year: year)
+    }
+
     private func firstString(in dict: [String: Any], keys: [String]) -> String? {
         for key in keys {
+            if dict[key] is NSNull { continue }
             if let value = dict[key] as? String {
+                if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
                 return value
             }
             if let value = dict[key] as? CustomStringConvertible {

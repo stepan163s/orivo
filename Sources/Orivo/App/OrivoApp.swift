@@ -6,6 +6,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppPerfTracker.shared.start("App Launch Total")
         setupSignalHandlers()
+        _ = OrivoUpdater.shared
         
         AppPerfTracker.shared.start("MenuBar Setup")
         MenuBarController.shared.setupMenuBar()
@@ -63,6 +64,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ConfigServer.shared.stop()
         SolverServer.shared.stop()
         ProcessSupervisor.shared.killAllSync()
+        SettingsManager.shared.flush()
+        LibraryManager.flushIfLoaded()
         LogManager.shared.closeAllHandles()
     }
     
@@ -214,6 +217,7 @@ struct LibraryWindowView: View {
                 PlayerView(player: player, url: appState.activePlayerURL, title: appState.activePlayerTitle, onClose: {
                     appState.closePlayer()
                 })
+                .id(ObjectIdentifier(player))
                 .transition(.opacity)
                 .ignoresSafeArea()
             }

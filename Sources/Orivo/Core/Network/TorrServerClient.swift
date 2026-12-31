@@ -127,12 +127,14 @@ public final class TorrServerClient: Sendable {
     }
     
     private func post<T: Codable>(endpoint: String, request: TorrServerRequest) async throws -> T {
+        guard await MainActor.run(body: { SettingsManager.shared.settings.useExternalServers || SettingsManager.shared.settings.useTorrServer }) else { throw URLError(.notConnectedToInternet) }
         let base = await getBaseURL()
         guard let url = URL(string: "\(base)\(endpoint)") else {
             throw URLError(.badURL)
         }
         
         var urlRequest = URLRequest(url: url)
+        urlRequest.timeoutInterval = 10
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("close", forHTTPHeaderField: "Connection") // Bypasses idle socket keep-alive timeout race condition
@@ -141,12 +143,13 @@ public final class TorrServerClient: Sendable {
         urlRequest.httpBody = try encoder.encode(request)
         
         var lastError: Error?
-        for attempt in 1...3 {
+        let attempts = request.action == "add" ? 1 : 2
+        for attempt in 1...attempts {
+            try Task.checkCancellation()
             do {
                 let (data, response) = try await URLSession.shared.data(for: urlRequest)
                 if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
-                    let bodyStr = String(data: data, encoding: .utf8) ?? ""
-                    LogManager.shared.log(serviceId: "system", text: "TorrServer returned status \(httpResponse.statusCode) for \(endpoint), body: \(bodyStr)", isError: true)
+                    LogManager.shared.log(serviceId: "system", text: "TorrServer returned status \(httpResponse.statusCode) for \(endpoint)", isError: true)
                     throw URLError(.badServerResponse)
                 }
                 guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
@@ -156,10 +159,10 @@ public final class TorrServerClient: Sendable {
                 return try decoder.decode(T.self, from: data)
             } catch {
                 lastError = error
-                LogManager.shared.log(serviceId: "system", text: "TorrServer API POST failed (attempt \(attempt)/3): \(error.localizedDescription)", isError: true)
-                if attempt < 3 {
+                LogManager.shared.log(serviceId: "system", text: "TorrServer API POST failed (attempt \(attempt)/\(attempts)): \(error.localizedDescription)", isError: true)
+                if attempt < attempts {
                     // Quick sleep before retrying on a fresh TCP socket
-                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    try await Task.sleep(nanoseconds: 200_000_000)
                 }
             }
         }

@@ -23,3 +23,6 @@ eddsa_key.private
 sparkle_key.private
 release_checklist.md
 image.png
+
+# Local Android client prototype (kept out of the macOS repository)
+/android-lampa/

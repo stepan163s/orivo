@@ -34,7 +34,9 @@ public struct MpvTrack: Identifiable, Hashable, Sendable {
 public class MpvPlayer: NSObject, @unchecked Sendable {
     private var handle: OpaquePointer?
     private var eventThread: Thread?
-    private var isRunning = false
+    private let stopLock = NSLock()
+    private var stopRequested = false
+
     
     // Render API context
     nonisolated(unsafe) private var renderContext: OpaquePointer?
@@ -123,11 +125,13 @@ public class MpvPlayer: NSObject, @unchecked Sendable {
         let status = mpv_initialize(handle)
         if status < 0 {
             let errString = String(cString: mpv_error_string(status))
+            mpv_destroy(handle)
+            self.handle = nil
             LogManager.shared.log(serviceId: "system", text: "MpvPlayer error: Failed to initialize mpv: \(errString)", isError: true)
             return
         }
         
-        self.isRunning = true
+
         startEventLoop()
     }
     
@@ -136,20 +140,25 @@ public class MpvPlayer: NSObject, @unchecked Sendable {
     }
     
     public func destroy() {
-        self.isRunning = false
-        
-        // Wait for the event thread to exit safely before destroying the handle
-        _ = eventLoopSemaphore.wait(timeout: .now() + 0.5)
-        
+        guard let handle else { return }
+        if eventThread != nil {
+            // Thread.cancel() before execution can skip the closure and its completion signal.
+            stopLock.withLock { stopRequested = true }
+            mpv_wakeup(handle)
+            eventLoopSemaphore.wait()
+            eventThread = nil
+        }
+        onPlaybackProgress = nil
+        onPlaybackStateChanged = nil
         if let renderContext = renderContext {
+            mpv_render_context_set_update_callback(renderContext, nil, nil)
             mpv_render_context_free(renderContext)
             self.renderContext = nil
         }
         
-        if let handle = handle {
-            mpv_terminate_destroy(handle)
-            self.handle = nil
-        }
+        onRenderUpdate = nil
+        mpv_terminate_destroy(handle)
+        self.handle = nil
     }
     
     public func getHandle() -> OpaquePointer? {
@@ -392,15 +401,13 @@ public class MpvPlayer: NSObject, @unchecked Sendable {
     }
     
     private func startEventLoop() {
-        eventThread = Thread { [weak self] in
-            defer {
-                self?.eventLoopSemaphore.signal()
-            }
+        eventThread = Thread { [weak self, eventLoopSemaphore] in
+            defer { eventLoopSemaphore.signal() }
             guard let self = self else { return }
             var duration: Double = 0.0
             var timePos: Double = 0.0
             
-            while self.isRunning, let handle = self.handle {
+            while !self.stopLock.withLock({ self.stopRequested }), let handle = self.handle {
                 let eventPtr = mpv_wait_event(handle, 0.1)
                 guard let event = eventPtr?.pointee else { continue }
                 
@@ -424,16 +431,18 @@ public class MpvPlayer: NSObject, @unchecked Sendable {
                         let value = prop.data.assumingMemoryBound(to: Double.self).pointee
                         if name == "time-pos" {
                             timePos = value
-                            self.currentTime = value
-                            self.onPlaybackProgress?(timePos, duration)
                         } else if name == "duration" {
                             duration = value
-                            self.duration = value
+                        } else { continue }
+                        DispatchQueue.main.async { [weak self, timePos, duration] in
+                            guard let self, self.handle != nil else { return }
+                            self.currentTime = timePos
+                            self.duration = duration
                             self.onPlaybackProgress?(timePos, duration)
                         }
                     } else if prop.format == MPV_FORMAT_FLAG {
                         let paused = prop.data.assumingMemoryBound(to: Int32.self).pointee
-                        self.onPlaybackStateChanged?(paused == 0)
+                        DispatchQueue.main.async { [weak self] in self?.onPlaybackStateChanged?(paused == 0) }
                     }
                 }
             }

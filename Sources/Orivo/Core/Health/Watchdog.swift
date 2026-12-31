@@ -40,10 +40,11 @@ public final class Watchdog {
         for service in services {
             let status = statuses[service.id] ?? .stopped
             
-            guard status.isRunning else { continue }
+            guard status.isRunning, let run = ServiceManager.shared.currentRun(service.id) else { continue }
             
             checkHealth(of: service) { isHealthy in
                 DispatchQueue.main.async {
+                    guard ServiceManager.shared.currentRun(service.id) == run else { return }
                     self.handleHealthResult(for: service, isHealthy: isHealthy)
                 }
             }
@@ -60,16 +61,14 @@ public final class Watchdog {
         request.httpMethod = "GET"
         request.timeoutInterval = 3.0
         
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
             if error != nil {
                 completion(false)
                 return
             }
             
             if let httpResponse = response as? HTTPURLResponse {
-                // Hitting custom health check endpoints like /echo on TorrServer returns 404 Not Found,
-                // which indicates the server is active, listening, and responsive.
-                let healthy = (200...399).contains(httpResponse.statusCode) || httpResponse.statusCode == 404 || httpResponse.statusCode == 405
+                let healthy = ServiceProbe.accepts(url: url, status: httpResponse.statusCode, data: data)
                 completion(healthy)
             } else {
                 completion(false)
@@ -100,7 +99,7 @@ public final class Watchdog {
             let processAlive = ProcessSupervisor.shared.isAlive(serviceId: serviceId)
             
             if (hasLocalProcess && !processAlive) || failures >= 3 {
-                handleServiceFailure(service: service)
+                if !ServiceManager.shared.rollbackIfNeeded(serviceId) { handleServiceFailure(service: service) }
             }
         }
     }

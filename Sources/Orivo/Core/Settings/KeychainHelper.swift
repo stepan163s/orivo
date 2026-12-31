@@ -1,88 +1,50 @@
 import Foundation
+import Security
 
-public final class KeychainHelper: @unchecked Sendable {
-    public static let shared = KeychainHelper()
-    
-    private let fileURL: URL
-    private let lock = NSLock()
-    private var cache: [String: String] = [:]
-    private let salt: [UInt8] = [83, 101, 99, 114, 101, 116, 83, 97, 108, 116, 75, 101, 121, 57, 57] // "SecretSaltKey99"
-    
-    private init() {
-        let paths = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-        let appSupport = paths[0]
-        self.fileURL = appSupport.appendingPathComponent("Orivo/config/.secrets.dat")
-        loadFromFile()
+// One item makes a settings snapshot atomic across all credentials.
+@MainActor
+enum KeychainHelper {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.orivo.manager",
+        kSecAttrAccount as String: "credentials.v1"
+    ]
+
+    static func read() throws -> [String: String]? {
+        var request = query
+        request[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        return try JSONDecoder().decode([String: String].self, from: data)
     }
-    
-    private func loadFromFile() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: String] {
-                var decrypted: [String: String] = [:]
-                for (k, v) in json {
-                    if let decodedData = Data(base64Encoded: v) {
-                        decrypted[k] = decrypt(decodedData)
-                    }
-                }
-                self.cache = decrypted
-            }
-        } catch {
-            // Fallback silently
+
+    static func write(_ values: [String: String]) throws {
+        let data = try JSONEncoder().encode(values)
+        var attributes: [String: Any] = [kSecValueData as String: data]
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            attributes.merge(query) { _, rhs in rhs }
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(attributes as CFDictionary, nil)
+        }
+        guard status == errSecSuccess, try read() == values else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
     }
-    
-    private func saveToFile() {
-        do {
-            var encrypted: [String: String] = [:]
-            for (k, v) in cache {
-                encrypted[k] = encrypt(v).base64EncodedString()
-            }
-            let data = try JSONSerialization.data(withJSONObject: encrypted, options: [])
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            // Fallback silently
+
+    static func legacy(_ url: URL) throws -> [String: String] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
+        let old = try JSONDecoder().decode([String:String].self, from: Data(contentsOf: url))
+        let salt = Array("SecretSaltKey99".utf8)
+        return try old.mapValues { encoded in
+            guard let data = Data(base64Encoded: encoded),
+                  let value = String(bytes: data.enumerated().map({ $1 ^ salt[$0 % salt.count] }), encoding: .utf8)
+            else { throw CocoaError(.fileReadCorruptFile) }
+            return value
         }
-    }
-    
-    private func encrypt(_ value: String) -> Data {
-        let bytes = Array(value.utf8)
-        var result = [UInt8]()
-        for i in 0..<bytes.count {
-            result.append(bytes[i] ^ salt[i % salt.count])
-        }
-        return Data(result)
-    }
-    
-    private func decrypt(_ data: Data) -> String {
-        let bytes = Array(data)
-        var result = [UInt8]()
-        for i in 0..<bytes.count {
-            result.append(bytes[i] ^ salt[i % salt.count])
-        }
-        return String(bytes: result, encoding: .utf8) ?? ""
-    }
-    
-    public func save(key: String, value: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        cache[key] = value
-        saveToFile()
-    }
-    
-    public func load(key: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        let val = cache[key]
-        return (val == nil || val!.isEmpty) ? nil : val
-    }
-    
-    public func delete(key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        cache.removeValue(forKey: key)
-        saveToFile()
     }
 }

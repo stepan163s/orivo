@@ -16,13 +16,7 @@ public struct PlayerView: View {
     @State private var dragTime: Double = 0.0
     @State private var trackSelectionVersion: Int = 0
     
-    // TorrServer buffering properties
-    @State private var bufferingProgress: Double = 0.0
-    @State private var bufferingSpeed: String = ""
-    @State private var bufferingPeers: String = ""
-    @State private var isTorrServerBuffering: Bool = false
-    @State private var bufferTimer: Timer? = nil
-    
+    @State private var timedOut = false
     public init(player: MpvPlayer, url: String, title: String, onClose: @escaping () -> Void) {
         self.player = player
         self.url = url
@@ -37,7 +31,7 @@ public struct PlayerView: View {
                 .ignoresSafeArea()
             
             // Hover overlay (Controls)
-            if isOverlayVisible && !isTorrServerBuffering {
+            if isOverlayVisible {
                 ZStack {
                     // Top Bar
                     VStack {
@@ -53,8 +47,6 @@ public struct PlayerView: View {
                             Spacer()
                             
                             Button(action: {
-                                bufferTimer?.invalidate()
-                                bufferTimer = nil
                                 onClose()
                             }) {
                                 Image(systemName: "xmark")
@@ -247,55 +239,8 @@ public struct PlayerView: View {
                 .transition(.opacity)
             }
             
-            // Translucent Buffering Overlay
-            if isTorrServerBuffering {
-                ZStack {
-                    Color.black.opacity(0.85)
-                        .ignoresSafeArea()
-                    
-                    // Center: Simple Loader Spinner
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                            .tint(.white)
-                        Text("Буферизация видеопотока...")
-                            .font(.system(size: 13, weight: .medium, design: .rounded))
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                    
-                    // Bottom: Minimalist Stats & Cancel Button
-                    VStack {
-                        Spacer()
-                        
-                        VStack(spacing: 10) {
-                            Text("\(bufferingSpeed.isEmpty ? "0 КБ/с" : bufferingSpeed)  •  \(bufferingPeers.isEmpty ? "0 / 0" : bufferingPeers) пиров")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.6))
-                            
-                            Button(action: {
-                                bufferTimer?.invalidate()
-                                bufferTimer = nil
-                                onClose()
-                            }) {
-                                Text("Отмена")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                    .foregroundColor(.white.opacity(0.9))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.12))
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-                        .padding(.bottom, 48)
-                    }
-                }
-                .transition(.opacity)
-                .zIndex(10)
-            }
-            
             // Translucent spinner fallback while waiting for player metadata to load
-            if duration == 0.0 && !isTorrServerBuffering {
+            if duration == 0.0 && currentTime == 0 {
                 ZStack {
                     Color.black.opacity(0.85)
                         .ignoresSafeArea()
@@ -303,9 +248,10 @@ public struct PlayerView: View {
                     VStack(spacing: 16) {
                         ProgressView()
                             .scaleEffect(1.5)
-                        Text("Подготовка видеопотока...")
+                        Text(timedOut ? "Видеопоток не отвечает" : "Подготовка видеопотока...")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(.white.opacity(0.7))
+                        Button("Закрыть", action: onClose)
                     }
                 }
                 .transition(.opacity)
@@ -319,14 +265,21 @@ public struct PlayerView: View {
         .onAppear {
             setupPlayerCallbacks()
             showOverlayTemporarily()
-            checkForTorrServerBuffering()
+        }
+        .task {
+            do { try await Task.sleep(for: .seconds(90)) } catch { return }
+            if duration == 0 && currentTime == 0 {
+                timedOut = true
+                player.pause()
+            }
         }
         .onDisappear {
-            bufferTimer?.invalidate()
-            bufferTimer = nil
+            hideTimer?.invalidate()
+            player.onPlaybackProgress = nil
+            player.onPlaybackStateChanged = nil
         }
     }
-    
+
     private func setupPlayerCallbacks() {
         player.onPlaybackProgress = { current, total in
             DispatchQueue.main.async {
@@ -336,7 +289,7 @@ public struct PlayerView: View {
                 self.duration = total
                 
                 // Forward progress to AppStateManager for scrobbling and Kinorium status sync
-                AppStateManager.shared.updateProgress(current: current, total: total)
+                AppStateManager.shared.updateProgress(from: self.player, current: current, total: total)
             }
         }
         
@@ -360,52 +313,6 @@ public struct PlayerView: View {
                 }
             }
         }
-    }
-    
-    private func checkForTorrServerBuffering() {
-        guard let torrentHash = extractTorrentHash(from: url) else {
-            return
-        }
-        
-        // Pause playback temporarily during initial buffering phase
-        player.pause()
-        isTorrServerBuffering = true
-        
-        bufferTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-            Task { @MainActor in
-                do {
-                    let status = try await TorrServerClient.shared.getTorrentStatus(hash: torrentHash)
-                    self.bufferingProgress = status.bufferingProgress
-                    self.bufferingSpeed = status.formattedSpeed
-                    self.bufferingPeers = "\(status.active_peers ?? 0) / \(status.total_peers ?? 0)"
-                    
-                    let isReady = status.status == 3 || status.bufferingProgress >= 1.0
-                    
-                    if isReady {
-                        // Buffer is complete. Tell mpv to start loading stream & reading headers
-                        self.player.play()
-                        
-                        // Wait until mpv actually reads stream headers and gets a valid duration
-                        if self.duration > 0 {
-                            self.isTorrServerBuffering = false
-                            self.bufferTimer?.invalidate()
-                            self.bufferTimer = nil
-                        }
-                    }
-                } catch {
-                    print("Buffering check query error: \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-    
-    private func extractTorrentHash(from urlString: String) -> String? {
-        guard let url = URL(string: urlString),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let queryItems = components.queryItems else {
-            return nil
-        }
-        return queryItems.first(where: { $0.name == "link" })?.value
     }
     
     private func formatTime(_ seconds: Double) -> String {

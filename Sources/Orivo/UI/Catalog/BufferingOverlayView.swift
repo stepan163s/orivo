@@ -5,17 +5,15 @@ public struct BufferingOverlayView: View {
     let fileIndex: Int
     let filename: String
     let title: String
-    let mediaId: Int?
-    let kinoriumId: String?
+    let media: TMDBMedia
     let onClose: () -> Void
     
-    public init(hash: String, fileIndex: Int, filename: String, title: String, mediaId: Int? = nil, kinoriumId: String? = nil, onClose: @escaping () -> Void) {
+    public init(hash: String, fileIndex: Int, filename: String, title: String, media: TMDBMedia, onClose: @escaping () -> Void) {
         self.hash = hash
         self.fileIndex = fileIndex
         self.filename = filename
         self.title = title
-        self.mediaId = mediaId
-        self.kinoriumId = kinoriumId
+        self.media = media
         self.onClose = onClose
     }
     
@@ -25,7 +23,7 @@ public struct BufferingOverlayView: View {
     @State private var totalPeers: Int = 0
     @State private var statusString: String = "Подключение..."
     
-    @State private var statusTimer: Timer? = nil
+    @State private var cancelled = false
     
     public var body: some View {
         ZStack {
@@ -50,7 +48,7 @@ public struct BufferingOverlayView: View {
                     Spacer()
                     
                     Button(action: {
-                        stopTimer()
+                        cancelled = true
                         onClose()
                     }) {
                         Image(systemName: "xmark")
@@ -121,70 +119,25 @@ public struct BufferingOverlayView: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Color.white.opacity(0.08), lineWidth: 1)
         )
-        .onAppear {
-            startTimer()
-        }
-        .onDisappear {
-            stopTimer()
-        }
-    }
-    
-    private func startTimer() {
-        LogManager.shared.log(serviceId: "system", text: "BufferingOverlayView: startTimer called for hash \(hash), fileIndex \(fileIndex)")
-        queryStatus()
-        
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-            Task { @MainActor in
-                queryStatus()
-            }
-        }
-    }
-    
-    private func stopTimer() {
-        LogManager.shared.log(serviceId: "system", text: "BufferingOverlayView: stopTimer called")
-        statusTimer?.invalidate()
-        statusTimer = nil
-    }
-    
-    @MainActor
-    private func queryStatus() {
-        Task {
+        .task(id: hash) {
             do {
-                let statusResponse = try await TorrServerClient.shared.getTorrentStatus(hash: hash)
-                
-                // Update stats
-                self.progress = statusResponse.bufferingProgress
-                self.speedString = statusResponse.formattedSpeed
-                self.peersCount = statusResponse.active_peers ?? 0
-                self.totalPeers = statusResponse.total_peers ?? 0
-                
-                if statusResponse.status == 3 || statusResponse.bufferingProgress >= 1.0 {
-                    self.statusString = "Готово"
-                    stopTimer()
-                    playVideo()
-                } else {
-                    switch statusResponse.status {
-                    case 1:
-                        self.statusString = "Поиск пиров..."
-                    case 2:
-                        self.statusString = "Буферизация..."
-                    default:
-                        self.statusString = "Подключение..."
-                    }
+                try await TorrentBuffer.wait(hash: hash) { status in
+                    progress = status.bufferingProgress
+                    speedString = status.formattedSpeed
+                    peersCount = status.active_peers ?? 0
+                    totalPeers = status.total_peers ?? 0
+                    statusString = status.status == 1 ? "Поиск пиров..." : "Буферизация..."
                 }
+                guard !cancelled, !Task.isCancelled else { return }
+                cancelled = true
+                let url = TorrServerClient.shared.getPlayURL(hash: hash, fileIndex: fileIndex, filename: filename)
+                NotificationCenter.default.post(name: NSNotification.Name("CloseCatalogSheets"), object: nil)
+                AppStateManager.shared.play(url: url, title: title, media: media)
+                onClose()
             } catch {
-                LogManager.shared.log(serviceId: "system", text: "BufferingOverlayView: TorrServer buffering status check error: \(error.localizedDescription)", isError: true)
+                if !Task.isCancelled { statusString = "Нет ответа. Попробуйте другую раздачу" }
             }
         }
-    }
-    
-    private func playVideo() {
-        let playURL = TorrServerClient.shared.getPlayURL(hash: hash, fileIndex: fileIndex, filename: filename)
-        
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: NSNotification.Name("CloseCatalogSheets"), object: nil)
-            AppStateManager.shared.play(url: playURL, title: title, mediaId: mediaId, kinoriumID: kinoriumId)
-            onClose()
-        }
+        .onDisappear { cancelled = true }
     }
 }

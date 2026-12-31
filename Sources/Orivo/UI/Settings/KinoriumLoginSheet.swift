@@ -50,43 +50,10 @@ struct KinoriumWebView: NSViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         
-        // Inject JS bridge to capture console logs and window errors
-        let source = """
-        (function() {
-            var originalLog = console.log;
-            var originalError = console.error;
-            var originalWarn = console.warn;
-            
-            console.log = function() {
-                var msg = Array.prototype.slice.call(arguments).join(' ');
-                window.webkit.messageHandlers.consoleLog.postMessage('[LOG] ' + msg);
-                originalLog.apply(console, arguments);
-            };
-            console.error = function() {
-                var msg = Array.prototype.slice.call(arguments).join(' ');
-                window.webkit.messageHandlers.consoleLog.postMessage('[ERROR] ' + msg);
-                originalError.apply(console, arguments);
-            };
-            console.warn = function() {
-                var msg = Array.prototype.slice.call(arguments).join(' ');
-                window.webkit.messageHandlers.consoleLog.postMessage('[WARN] ' + msg);
-                originalWarn.apply(console, arguments);
-            };
-            window.onerror = function(message, source, lineno, colno, error) {
-                var errorMsg = 'WINDOW ERROR: ' + message + ' at ' + source + ':' + lineno + ':' + colno;
-                window.webkit.messageHandlers.consoleLog.postMessage(errorMsg);
-                return false;
-            };
-        })();
-        """
-        let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false)
-        configuration.userContentController.addUserScript(script)
-        
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         
-        configuration.userContentController.add(context.coordinator, name: "consoleLog")
         
         // Set standard macOS Safari User Agent to prevent Google OAuth block
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -102,23 +69,15 @@ struct KinoriumWebView: NSViewRepresentable {
         Coordinator(self)
     }
     
-    class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: KinoriumWebView
         
         init(_ parent: KinoriumWebView) {
             self.parent = parent
         }
         
-        // WKScriptMessageHandler
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            if message.name == "consoleLog", let body = message.body as? String {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: JS: \(body)")
-            }
-        }
-        
         // Handle target="_blank" and window.open by forcing the link to load in the current web view
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Intercepted popup request to \(navigationAction.request.url?.absoluteString ?? "about:blank"). Creating background webview.")
             let dummyWebView = WKWebView(frame: .zero, configuration: configuration)
             return dummyWebView
         }
@@ -144,7 +103,6 @@ struct KinoriumWebView: NSViewRepresentable {
         
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             if let url = navigationAction.request.url {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Navigating to \(url.absoluteString)")
                 
                 // Bypass Google's regional SetSID domain synchronization hangs on .ru domains
                 if url.path.contains("/accounts/SetSID"),
@@ -153,7 +111,6 @@ struct KinoriumWebView: NSViewRepresentable {
                    let continueVal = continueItem.value,
                    let continueURL = URL(string: continueVal) {
                     
-                    LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Bypassing regional SetSID redirect loop. Loading continue URL directly: \(continueURL.absoluteString)")
                     
                     DispatchQueue.main.async {
                         webView.load(URLRequest(url: continueURL))
@@ -163,7 +120,6 @@ struct KinoriumWebView: NSViewRepresentable {
                 }
                 
                 if url.scheme == "kinorium" {
-                    LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Intercepted deep link URL: \(url.absoluteString)")
                     
                     if let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
                        let queryItems = components.queryItems {
@@ -195,16 +151,7 @@ struct KinoriumWebView: NSViewRepresentable {
         }
         
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Finished loading page: \(webView.url?.absoluteString ?? "none") | Title: \(webView.title ?? "none")")
             checkForCookies(in: webView)
-        }
-        
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Navigation failed to page: \(webView.url?.absoluteString ?? "none") | Error: \(error.localizedDescription)", isError: true)
-        }
-        
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            LogManager.shared.log(serviceId: "system", text: "KinoriumWebView: Provisional navigation failed to page: \(webView.url?.absoluteString ?? "none") | Error: \(error.localizedDescription)", isError: true)
         }
         
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

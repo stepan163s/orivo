@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import AppKit
 
 private struct SendableConnection: @unchecked Sendable {
     let connection: NWConnection
@@ -89,10 +90,39 @@ public final class ConfigServer: @unchecked Sendable {
     public static let shared = ConfigServer()
     
     private var listener: NWListener?
+    private var discoveryListener: NWListener?
     private let queue = DispatchQueue(label: "com.orivo.configserver", qos: .background)
     private var activeHandlers: [UUID: ConfigConnectionHandler] = [:]
     private let handlerLock = NSLock()
     
+    @MainActor private var pairingUntil = Date.distantPast
+    @MainActor private var approvals: [String: (String, Date)] = [:]
+
+    @MainActor func beginPairing() {
+        approvals.removeAll()
+        pairingUntil = Date().addingTimeInterval(60)
+    }
+
+    @MainActor private func authorize(_ host: String) -> String? {
+        guard pairingUntil > Date() else { return nil }
+        pairingUntil = .distantPast
+        let alert = NSAlert()
+        alert.messageText = "Разрешить доступ устройству \(host)?"
+        alert.informativeText = "На один час устройство получит доступ к поиску Jackett и TorrServer. Подтверждайте только в доверенной сети."
+        alert.addButton(withTitle: "Отклонить")
+        alert.addButton(withTitle: "Разрешить")
+        guard alert.runModal() == .alertSecondButtonReturn else { return nil }
+        let token = UUID().uuidString
+        approvals[host] = (token, Date().addingTimeInterval(3600))
+        return token
+    }
+
+    @MainActor private func approvedPath(_ path: String, host: String) -> String? {
+        guard let (token, expiry) = approvals[host], expiry > Date(),
+              path.hasPrefix("/" + token + "/") else { return nil }
+        return String(path.dropFirst(token.count + 1))
+    }
+
     private init() {}
     
     public func start() {
@@ -120,6 +150,7 @@ public final class ConfigServer: @unchecked Sendable {
                     self?.handleConnection(connection)
                 }
                 listener.start(queue: self.queue)
+                self.startDiscoveryResponder(configPort: port)
             } catch {
                 LogManager.shared.log(serviceId: "system", text: "Auto-config server init error on port \(port): \(error.localizedDescription)", isError: true)
             }
@@ -129,6 +160,8 @@ public final class ConfigServer: @unchecked Sendable {
     public func stop() {
         listener?.cancel()
         listener = nil
+        discoveryListener?.cancel()
+        discoveryListener = nil
         handlerLock.lock()
         activeHandlers.removeAll()
         handlerLock.unlock()
@@ -188,10 +221,23 @@ public final class ConfigServer: @unchecked Sendable {
         guard parts.count >= 2 else { connection.cancel(); return }
         
         let method = parts[0]
-        let path = parts[1]
-        
-        LogManager.shared.log(serviceId: "system", text: "ConfigServer: Received \(method) request for \(path)")
-        
+        var path = parts[1]
+        guard case let .hostPort(host, _) = connection.endpoint else { connection.cancel(); return }
+        let peer = String(describing: host)
+        let local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].contains(peer.split(separator: "%").first.map(String.init) ?? "")
+        var grant = ""
+        if path == "/orivo/config" {
+            guard method == "GET", let token = await authorize(peer) else { connection.cancel(); return }
+            grant = "/" + token
+        } else if !local {
+            guard let allowed = await approvedPath(path, host: peer),
+                  allowed.hasPrefix("/jackett/") || allowed.hasPrefix("/torrserver/") else {
+                connection.cancel()
+                return
+            }
+            path = allowed
+        }
+
         // Handle CORS preflight
         if method == "OPTIONS" {
             sendPreflightResponse(connection: connection)
@@ -223,6 +269,26 @@ public final class ConfigServer: @unchecked Sendable {
         let (settings, torrPort, jackettPort) = await MainActor.run {
             (SettingsManager.shared.settings, ServiceManager.shared.resolvedTorrServerPort, ServiceManager.shared.resolvedJackettPort)
         }
+
+        if method == "GET" && path == "/orivo/config" {
+            let localIP = NetworkUtils.getLocalIPAddress()
+            let configPort = await MainActor.run { ServiceManager.shared.resolvedConfigServerPort }
+            let localConfigBase = "http://\(localIP):\(configPort)"
+            let jackettBase = localConfigBase + grant + "/jackett"
+            let torrserverBase = localConfigBase + grant + "/torrserver"
+            let jackettKey = "orivo_secured_key"
+            let response: [String: Any] = [
+                "protocolVersion": 1,
+                "source": "local",
+                "torrserverUrl": torrserverBase,
+                "jackettUrl": jackettBase,
+                "jackettKey": jackettKey,
+                "parserUrl": "\(jackettBase)/api/v2.0/indexers/all/results/torznab/api?apikey=\(jackettKey)&",
+            ]
+            let jsonData = (try? JSONSerialization.data(withJSONObject: response, options: [])) ?? Data("{}".utf8)
+            sendDataResponse(body: jsonData, contentType: "application/json", connection: connection)
+            return
+        }
         
         var headersToForward: [String: String] = [:]
         for line in headerLines.dropFirst() {
@@ -239,6 +305,7 @@ public final class ConfigServer: @unchecked Sendable {
         
         // CORS proxy: forward /jackett/* → http://127.0.0.1:resolvedJackettPort/* (or external host)
         if path.hasPrefix("/jackett") {
+            guard settings.useExternalServers || settings.useJackett else { connection.cancel(); return }
             let jackettPath = String(path.dropFirst("/jackett".count))
             let upstreamBase = (settings.useExternalServers && !settings.externalJackettHost.isEmpty)
                 ? settings.externalJackettHost
@@ -266,6 +333,7 @@ public final class ConfigServer: @unchecked Sendable {
         
         // CORS proxy: forward /torrserver/* → http://127.0.0.1:resolvedTorrServerPort/* (or external host)
         if path.hasPrefix("/torrserver") {
+            guard settings.useExternalServers || settings.useTorrServer else { connection.cancel(); return }
             let torrPath = String(path.dropFirst("/torrserver".count))
             let upstreamBase = (settings.useExternalServers && !settings.externalTorrServerHost.isEmpty)
                 ? settings.externalTorrServerHost
@@ -286,6 +354,36 @@ public final class ConfigServer: @unchecked Sendable {
     }
     
     // MARK: - CORS proxy forwarding
+
+    private func startDiscoveryResponder(configPort: Int) {
+        guard discoveryListener == nil, let port = NWEndpoint.Port(rawValue: 8098) else { return }
+        do {
+            let listener = try NWListener(using: .udp, on: port)
+            discoveryListener = listener
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { return }
+                connection.start(queue: self.queue)
+                connection.receiveMessage { data, _, _, _ in
+                    guard let data,
+                          String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "ORIVO_DISCOVER_V1" else {
+                        connection.cancel()
+                        return
+                    }
+                    let ip = NetworkUtils.getLocalIPAddress()
+                    let payload: [String: Any] = [
+                        "service": "orivo",
+                        "protocolVersion": 1,
+                        "configUrl": "http://\(ip):\(configPort)/orivo/config"
+                    ]
+                    let response = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+                    connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                }
+            }
+            listener.start(queue: queue)
+        } catch {
+            LogManager.shared.log(serviceId: "system", text: "Orivo discovery responder failed: \(error.localizedDescription)", isError: true)
+        }
+    }
     
     private func proxyRequest(urlString: String, method: String, headers: [String: String], body: Data?, connection: NWConnection) {
         // Pre-encode raw square brackets to prevent Swift's URL(string:) from triggering double-encoding
@@ -375,7 +473,10 @@ public final class ConfigServer: @unchecked Sendable {
     }
     
     private func sendTextResponse(body: String, contentType: String, connection: NWConnection) {
-        let responseData = body.data(using: .utf8) ?? Data()
+        sendDataResponse(body: body.data(using: .utf8) ?? Data(), contentType: contentType, connection: connection)
+    }
+
+    private func sendDataResponse(body responseData: Data, contentType: String, connection: NWConnection) {
         let headers = [
             "HTTP/1.1 200 OK",
             "Content-Type: \(contentType); charset=utf-8",

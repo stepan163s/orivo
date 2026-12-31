@@ -9,6 +9,9 @@ public struct KinoriumRatingModalView: View {
     @State private var isLoading: Bool = false
     @State private var errorMessage: String? = nil
     
+    @State private var publication: KinoriumClient.PublicationResult?
+    private var review: String { comment.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     public init(target: KinoriumRatingTarget) {
         self.target = target
     }
@@ -18,7 +21,7 @@ public struct KinoriumRatingModalView: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Оценить просмотр")
+                    Text("Оценить в Кинориуме")
                         .font(.system(size: 20, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     Text(target.title)
@@ -37,6 +40,7 @@ public struct KinoriumRatingModalView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(PlainButtonStyle())
+                .disabled(isLoading)
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)
@@ -45,80 +49,102 @@ public struct KinoriumRatingModalView: View {
                 .background(Color.white.opacity(0.1))
                 .padding(.horizontal, 24)
             
-            // Rating selector
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Ваша оценка (1-10)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.5))
-                    .padding(.horizontal, 24)
-                
-                HStack(spacing: 6) {
-                    ForEach(1...10, id: \.self) { num in
-                        Button(action: {
-                            withAnimation(.spring(response: 0.2, dampingFraction: 0.6)) {
-                                rating = num
-                            }
-                        }) {
-                            Text("\(num)")
-                                .font(.system(size: 13, weight: .bold, design: .rounded))
-                                .foregroundColor(rating == num ? .white : ratingColor(for: num).opacity(0.8))
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    ZStack {
-                                        if rating == num {
-                                            ratingColor(for: num)
-                                                .cornerRadius(8)
-                                                .shadow(color: ratingColor(for: num).opacity(0.5), radius: 6)
-                                        } else {
-                                            Color.white.opacity(0.04)
-                                                .cornerRadius(8)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 8)
-                                                        .stroke(ratingColor(for: num).opacity(0.25), lineWidth: 1)
-                                                )
+            Group {
+                // Rating selector
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Ваша оценка (1-10)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.5))
+                        .padding(.horizontal, 24)
+
+                    HStack(spacing: 6) {
+                        ForEach(1...10, id: \.self) { num in
+                            Button(action: {
+                                withAnimation(.spring(response: 0.2, dampingFraction: 0.6)) {
+                                    rating = num
+                                }
+                            }) {
+                                Text("\(num)")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                                    .foregroundColor(rating == num ? .white : ratingColor(for: num).opacity(0.8))
+                                    .frame(width: 34, height: 34)
+                                    .background(
+                                        ZStack {
+                                            if rating == num {
+                                                ratingColor(for: num)
+                                                    .cornerRadius(8)
+                                                    .shadow(color: ratingColor(for: num).opacity(0.5), radius: 6)
+                                            } else {
+                                                Color.white.opacity(0.04)
+                                                    .cornerRadius(8)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8)
+                                                            .stroke(ratingColor(for: num).opacity(0.25), lineWidth: 1)
+                                                    )
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                            }
+                            .buttonStyle(PlainButtonStyle())
                         }
-                        .buttonStyle(PlainButtonStyle())
                     }
-                }
-                .padding(.horizontal, 24)
-            }
-            
-            // Comment input
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Комментарий или отзыв (необязательно)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.5))
                     .padding(.horizontal, 24)
-                
-                ZStack(alignment: .topLeading) {
-                    if comment.isEmpty {
-                        Text("Напишите ваше мнение о фильме...")
-                            .font(.system(size: 13))
-                            .foregroundColor(.white.opacity(0.25))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 8)
-                            .allowsHitTesting(false)
-                    }
-                    
-                    TextEditor(text: $comment)
-                        .font(.system(size: 13))
-                        .foregroundColor(.white)
-                        .padding(4)
-                        .frame(height: 100)
-                        .scrollContentBackground(.hidden)
-                        .background(Color.white.opacity(0.03))
-                        .cornerRadius(8)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                        )
                 }
-                .padding(.horizontal, 24)
+
+                // Comment input
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Мини-отзыв (необязательно)")
+                        Spacer()
+                        Text("\(review.count) / 280")
+                            .foregroundColor(review.count > 280 ? .red : .secondary)
+                    }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.5))
+                        .padding(.horizontal, 24)
+
+                    ZStack(alignment: .topLeading) {
+                        if comment.isEmpty {
+                            Text("Напишите ваше мнение о фильме...")
+                                .font(.system(size: 13))
+                                .foregroundColor(.white.opacity(0.25))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+
+                        TextEditor(text: $comment)
+                            .font(.system(size: 13))
+                            .foregroundColor(.white)
+                            .padding(4)
+                            .frame(height: 100)
+                            .scrollContentBackground(.hidden)
+                            .background(Color.white.opacity(0.03))
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                            )
+                    }
+                    .padding(.horizontal, 24)
+                }
+
             }
-            
+            .disabled(isLoading || publication != nil)
+            if let publication {
+                Text(publication == .confirmed
+                     ? (review.isEmpty ? "Оценка сохранена в Кинориуме." : "Оценка и отзыв подтверждены Кинориумом.")
+                     : "Не удалось подтвердить публикацию. Проверьте профиль Кинориума перед повторной отправкой.")
+                    .foregroundColor(publication == .confirmed ? .green : .orange)
+                    .font(.callout)
+                    .padding(.horizontal, 24)
+            } else {
+                Text("Фильм получит отметку «Просмотрено». Отзыв будет виден другим пользователям с учётом приватности профиля.")
+                    .foregroundColor(.secondary)
+                    .font(.caption)
+                    .padding(.horizontal, 24)
+            }
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 11, weight: .medium))
@@ -135,7 +161,7 @@ public struct KinoriumRatingModalView: View {
             // Footer Buttons
             HStack(spacing: 12) {
                 Button(action: { dismiss() }) {
-                    Text("Пропустить")
+                    Text(publication == nil ? "Отмена" : "Готово")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundColor(.white.opacity(0.6))
                         .frame(maxWidth: .infinity)
@@ -146,35 +172,40 @@ public struct KinoriumRatingModalView: View {
                 .buttonStyle(PlainButtonStyle())
                 .disabled(isLoading)
                 
-                Button(action: { submitRating() }) {
-                    HStack(spacing: 8) {
-                        if isLoading {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                        } else {
-                            Text("Отправить в Кинориум")
-                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                if publication == nil {
+                    Button(action: { submitRating() }) {
+                        HStack(spacing: 8) {
+                            if isLoading {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Text(review.isEmpty ? "Поставить оценку" : "Опубликовать")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                            }
                         }
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(
-                        LinearGradient(
-                            colors: [.blue, .cyan],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(
+                            LinearGradient(
+                                colors: [.blue, .cyan],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
-                    )
-                    .cornerRadius(8)
-                    .shadow(color: Color.blue.opacity(0.3), radius: 8)
+                        .cornerRadius(8)
+                        .shadow(color: Color.blue.opacity(0.3), radius: 8)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .disabled(isLoading || rating == 0 || review.count > 280)
+                    .opacity(rating == 0 || review.count > 280 ? 0.45 : 1)
                 }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(isLoading)
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
         }
+        .interactiveDismissDisabled(isLoading)
+        .preferredColorScheme(.dark)
         .frame(width: 480)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.95))
         .cornerRadius(16)
@@ -196,26 +227,16 @@ public struct KinoriumRatingModalView: View {
     }
     
     private func submitRating() {
+        guard !isLoading, publication == nil, rating > 0, review.count <= 280 else { return }
         isLoading = true
         errorMessage = nil
-        
         Task {
+            defer { isLoading = false }
             do {
-                try await KinoriumClient.shared.setMovieStatus(
-                    movieID: target.kinoriumID,
-                    status: .watched,
-                    rating: rating > 0 ? rating : nil,
-                    comment: comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : comment
+                publication = try await KinoriumClient.shared.publishRating(
+                    movieID: target.kinoriumID, rating: rating, comment: review
                 )
-                
-                LogManager.shared.log(serviceId: "system", text: "KinoriumRatingModalView: Rating and comment successfully sent to Kinorium!")
-                AppStateManager.shared.showHUD(message: "Кинориум: Оценка отправлена!", isSuccess: true)
-                isLoading = false
-                dismiss()
             } catch {
-                LogManager.shared.log(serviceId: "system", text: "KinoriumRatingModalView: Submit failed: \(error.localizedDescription)", isError: true)
-                AppStateManager.shared.showHUD(message: "Кинориум: Ошибка отправки оценки", isSuccess: false)
-                isLoading = false
                 errorMessage = error.localizedDescription
             }
         }

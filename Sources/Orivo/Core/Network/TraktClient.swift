@@ -57,7 +57,7 @@ public final class TraktClient: Sendable {
         let httpRes = response as? HTTPURLResponse
         let code = httpRes?.statusCode ?? 0
         let bodyStr = String(data: data, encoding: .utf8) ?? ""
-        LogManager.shared.log(serviceId: "system", text: "TraktClient: requestPairingCode response code: \(code), body: \(bodyStr)")
+        LogManager.shared.log(serviceId: "system", text: "TraktClient: requestPairingCode response code: \(code)")
         
         guard code == 200 else {
             throw NSError(domain: "TraktClient", code: code, userInfo: [NSLocalizedDescriptionKey: "Failed to request Trakt pairing code (Status \(code)): \(bodyStr)"])
@@ -90,48 +90,17 @@ public final class TraktClient: Sendable {
         }
     }
     
-    /// Sends a scrobble progress update to Trakt.tv
-    public func scrobbleProgress(mediaId: Int, progress: Double) async {
-        guard !accessToken.isEmpty else {
-            LogManager.shared.log(serviceId: "system", text: "TraktClient: Scrobbling progress for TMDB ID \(mediaId): \(String(format: "%.1f", progress))% (Trakt account not connected)")
-            return
-        }
-        
-        let url = URL(string: "https://api.trakt.tv/scrobble/start")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("2", forHTTPHeaderField: "trakt-api-version")
-        request.setValue(clientID, forHTTPHeaderField: "trakt-api-key")
-        
-        let body: [String: Any] = [
-            "movie": [
-                "ids": [
-                    "tmdb": mediaId
-                ]
-            ],
-            "progress": progress
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            LogManager.shared.log(serviceId: "system", text: "TraktClient: Scrobble progress response code: \(code)")
-        } catch {
-            LogManager.shared.log(serviceId: "system", text: "TraktClient: Scrobbling failed: \(error.localizedDescription)", isError: true)
-        }
+    public func scrobbleProgress(mediaId: Int, episodeID: Int? = nil, progress: Double) async {
+        await sendScrobble("start", mediaId: mediaId, episodeID: episodeID, progress: progress)
     }
-    
-    /// Sends a scrobble stop (mark watched) request to Trakt.tv
-    public func scrobbleStop(mediaId: Int, progress: Double) async {
-        guard !accessToken.isEmpty else {
-            LogManager.shared.log(serviceId: "system", text: "TraktClient: Scrobbling stop for TMDB ID \(mediaId): \(String(format: "%.1f", progress))% (Trakt account not connected)")
-            return
-        }
-        
-        let url = URL(string: "https://api.trakt.tv/scrobble/stop")!
+
+    public func scrobbleStop(mediaId: Int, episodeID: Int? = nil, progress: Double) async {
+        await sendScrobble("stop", mediaId: mediaId, episodeID: episodeID, progress: progress)
+    }
+
+    private func sendScrobble(_ action: String, mediaId: Int, episodeID: Int?, progress: Double) async {
+        guard !accessToken.isEmpty, progress.isFinite,
+              let url = URL(string: "https://api.trakt.tv/scrobble/\(action)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -140,17 +109,21 @@ public final class TraktClient: Sendable {
         request.setValue(clientID, forHTTPHeaderField: "trakt-api-key")
         
         let body: [String: Any] = [
-            "movie": [
+            (episodeID == nil ? "movie" : "episode"): [
                 "ids": [
-                    "tmdb": mediaId
+                    "tmdb": episodeID ?? mediaId
                 ]
             ],
             "progress": progress
         ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        
         do {
-            _ = try await URLSession.shared.data(for: request)
-        } catch {}
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+        } catch {
+            LogManager.shared.log(serviceId: "system", text: "Trakt \(action) failed: \(error.localizedDescription)", isError: true)
+        }
     }
 }

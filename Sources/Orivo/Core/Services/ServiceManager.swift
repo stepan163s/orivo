@@ -16,7 +16,7 @@ public final class ServiceManager: ObservableObject {
     private let appSupportDir: URL
     private let configURL: URL
     public let servicesDir: URL
-    private var cancellables = Set<AnyCancellable>()
+
     
     private init() {
         AppPerfTracker.shared.start("ServiceManager Init")
@@ -31,7 +31,7 @@ public final class ServiceManager: ObservableObject {
         setupDirectories()
         resolveDynamicPorts()
         loadServices()
-        observeEvents()
+
     }
     
     private func isPortBusy(_ port: Int) -> Bool {
@@ -56,28 +56,30 @@ public final class ServiceManager: ObservableObject {
         return rc < 0
     }
     
-    private func findFreePort(startingAt port: Int) -> Int {
-        var currentPort = port
-        while isPortBusy(currentPort) {
-            currentPort += 1
-        }
-        return currentPort
-    }
-    
     private func resolveDynamicPorts() {
         AppPerfTracker.shared.start("Port Resolution")
         defer { AppPerfTracker.shared.stop("Port Resolution") }
         
-        let rawTorr = 8090
-        let rawJackett = 9117
+        let rawTorr = SettingsManager.shared.settings.localPort("torrserver")
+        let rawJackett = SettingsManager.shared.settings.localPort("jackett")
         let rawConfig = 8098
         let rawSolver = 8191
         
-        self.resolvedTorrServerPort = isPortBusy(rawTorr) ? findFreePort(startingAt: 8091) : rawTorr
-        self.resolvedJackettPort = isPortBusy(rawJackett) ? findFreePort(startingAt: 9118) : rawJackett
-        self.resolvedConfigServerPort = isPortBusy(rawConfig) ? findFreePort(startingAt: 8099) : rawConfig
-        self.resolvedFlareSolverrPort = isPortBusy(rawSolver) ? findFreePort(startingAt: 8192) : rawSolver
-        
+        var assigned = Set<Int>()
+        func reserve(_ preferred: Int, fallback: Int) -> Int {
+            var port = preferred
+            if assigned.contains(port) || isPortBusy(port) {
+                port = fallback
+                while port < 65535 && (assigned.contains(port) || isPortBusy(port)) { port += 1 }
+            }
+            assigned.insert(port)
+            return port
+        }
+        resolvedTorrServerPort = reserve(rawTorr, fallback: 8091)
+        resolvedJackettPort = reserve(rawJackett, fallback: 9118)
+        resolvedConfigServerPort = reserve(rawConfig, fallback: 8099)
+        resolvedFlareSolverrPort = reserve(rawSolver, fallback: 8192)
+
         LogManager.shared.log(serviceId: "system", text: "Port resolution: TorrServer=\(resolvedTorrServerPort), Jackett=\(resolvedJackettPort), ConfigServer=\(resolvedConfigServerPort), FlareSolverr=\(resolvedFlareSolverrPort)")
     }
     
@@ -181,11 +183,40 @@ public final class ServiceManager: ObservableObject {
         guard old != status else { return }
         
         statuses[serviceId] = status
+        if status == .healthy { awaitingProbe.remove(serviceId) }
         LogManager.shared.log(serviceId: serviceId, text: "Status changed from \(old.rawValue) to \(status.rawValue)")
         EventBus.shared.post(.serviceStatusChanged(serviceId: serviceId, oldStatus: old, newStatus: status))
     }
     
+    private var awaitingProbe = Set<String>()
+
+    @discardableResult
+    func rollbackIfNeeded(_ id: String) -> Bool {
+        guard awaitingProbe.remove(id) != nil, let service = service(id: id) else { return false }
+        Task {
+            guard await stopAndWait(id) else { return }
+            do {
+                try ComponentInstall.restore(target: servicesDir.appendingPathComponent(id),
+                    backup: servicesDir.appendingPathComponent(".previous-" + id), name: service.binaryName)
+                LogManager.shared.log(serviceId: id, text: "Restored previous component after failed startup")
+                start(serviceId: id)
+            } catch {
+                setStatus(serviceId: id, status: .failed)
+                LogManager.shared.log(serviceId: id, text: "Rollback failed: " + error.localizedDescription, isError: true)
+            }
+        }
+        return true
+    }
+
+    private var stopping: [String: Task<Bool, Never>] = [:]
+    private var generation: [String: UUID] = [:]
+    func currentRun(_ id: String) -> UUID? { generation[id] }
+
     public func start(serviceId: String) {
+        guard stopping[serviceId] == nil, ![.installing, .repairing].contains(statuses[serviceId] ?? .stopped),
+              SettingsManager.shared.settings.enabled(serviceId) else { return }
+        let run = UUID()
+        generation[serviceId] = run
         guard !SettingsManager.shared.settings.useExternalServers else {
             LogManager.shared.log(serviceId: serviceId, text: "Cannot start local service: External servers mode is enabled.")
             return
@@ -208,7 +239,7 @@ public final class ServiceManager: ObservableObject {
         // Asynchronously check if the port is already active (adopting a running system/brew copy)
         checkIfPortActive(endpoint: service.healthEndpoint) { [weak self] isActive in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self, self.generation[serviceId] == run else { return }
                 if isActive {
                     LogManager.shared.log(serviceId: serviceId, text: "Detected active external instance already running on the target port. Adopting it.")
                     self.setStatus(serviceId: serviceId, status: .healthy)
@@ -218,6 +249,7 @@ public final class ServiceManager: ObservableObject {
                         try ProcessSupervisor.shared.launch(service: service, binaryPath: path)
                     } catch {
                         self.setStatus(serviceId: serviceId, status: .failed)
+                        self.rollbackIfNeeded(serviceId)
                         LogManager.shared.log(serviceId: serviceId, text: "Failed to launch service: \(error.localizedDescription)", isError: true)
                     }
                 }
@@ -226,9 +258,19 @@ public final class ServiceManager: ObservableObject {
     }
     
     public func repairAndStart(serviceId: String) {
+        guard statuses[serviceId] != .installing, statuses[serviceId] != .repairing else { return }
+        Task {
+            guard await stopAndWait(serviceId) else { return }
+            installStopped(serviceId: serviceId)
+        }
+    }
+
+    private func installStopped(serviceId: String) {
         guard let release = UpdateManager.shared.getOnboardingRelease(for: serviceId) else { return }
+        let installed = service(id: serviceId).map { isBinaryInstalled(service: $0) } ?? false
         UpdateManager.shared.startInstallation(serviceId: serviceId, urlString: release.url, sha256: release.sha256) { success in
             if success {
+                if installed { self.awaitingProbe.insert(serviceId) }
                 self.start(serviceId: serviceId)
             }
         }
@@ -244,14 +286,13 @@ public final class ServiceManager: ObservableObject {
         request.httpMethod = "GET"
         request.timeoutInterval = 1.0
         
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
             if error != nil {
                 completion(false)
                 return
             }
             if let httpResponse = response as? HTTPURLResponse {
-                // If it responds with 404 or 405, it means the server is running and port is occupied.
-                completion((200...399).contains(httpResponse.statusCode) || httpResponse.statusCode == 404 || httpResponse.statusCode == 405)
+                completion(ServiceProbe.accepts(url: url, status: httpResponse.statusCode, data: data))
             } else {
                 completion(false)
             }
@@ -259,28 +300,30 @@ public final class ServiceManager: ObservableObject {
         task.resume()
     }
     
+    func stopAndWait(_ id: String) async -> Bool {
+        if let task = stopping[id] { return await task.value }
+        generation[id] = nil
+        setStatus(serviceId: id, status: .stopping)
+        let task = Task {
+            let ok = await ProcessSupervisor.shared.terminateOwned(id)
+            stopping[id] = nil
+            setStatus(serviceId: id, status: ok ? .stopped : .failed)
+            return ok
+        }
+        stopping[id] = task
+        return await task.value
+    }
+
     public func stop(serviceId: String) {
-        setStatus(serviceId: serviceId, status: .stopping)
-        ProcessSupervisor.shared.stop(serviceId: serviceId)
-        
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if ProcessSupervisor.shared.isAlive(serviceId: serviceId) {
-                ProcessSupervisor.shared.killProcess(serviceId: serviceId)
-            }
-            self.setStatus(serviceId: serviceId, status: .stopped)
-        }
+        Task { _ = await stopAndWait(serviceId) }
     }
-    
+
     public func restart(serviceId: String) {
-        setStatus(serviceId: serviceId, status: .restarting)
-        stop(serviceId: serviceId)
         Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            self.start(serviceId: serviceId)
+            if await stopAndWait(serviceId) { start(serviceId: serviceId) }
         }
     }
-    
+
     public func startAllAutoStartServices() {
         guard !SettingsManager.shared.settings.useExternalServers else {
             LogManager.shared.log(serviceId: "system", text: "External servers mode enabled. Local services auto-start skipped.")
@@ -304,25 +347,6 @@ public final class ServiceManager: ObservableObject {
         }
     }
     
-    private func observeEvents() {
-        EventBus.shared.publisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] event in
-                switch event {
-                case .serviceStatusChanged(let serviceId, _, let newStatus):
-                    if newStatus == .failed {
-                        let currentStatus = self?.statuses[serviceId] ?? .stopped
-                        if currentStatus != .stopped && currentStatus != .stopping {
-                            self?.statuses[serviceId] = .failed
-                        }
-                    }
-                default:
-                    break
-                }
-            }
-            .store(in: &cancellables)
-    }
-    
     public func service(id: String) -> Service? {
         return services.first(where: { $0.id == id })
     }
@@ -337,13 +361,33 @@ public final class ServiceManager: ObservableObject {
         do {
             let data = try Data(contentsOf: configPath)
             if var json = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                json["FlareSolverrUrl"] = "http://127.0.0.1:8191/"
+                json["FlareSolverrUrl"] = "http://127.0.0.1:\(resolvedFlareSolverrPort)/"
                 let updatedData = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted])
                 try updatedData.write(to: configPath)
-                LogManager.shared.log(serviceId: "system", text: "Jackett FlareSolverr URL auto-configured to http://127.0.0.1:8191/")
+                LogManager.shared.log(serviceId: "system", text: "Jackett FlareSolverr URL auto-configured to http://127.0.0.1:\(resolvedFlareSolverrPort)/")
             }
         } catch {
             LogManager.shared.log(serviceId: "system", text: "Failed to auto-configure Jackett FlareSolverr: \(error.localizedDescription)", isError: true)
         }
+    }
+}
+
+extension AppSettings {
+    func enabled(_ id: String) -> Bool { id == "jackett" ? useJackett : useTorrServer }
+    func localPort(_ id: String) -> Int {
+        let jackett = id == "jackett"
+        let url = URLComponents(string: jackett ? jackettHost : torrserverHost)
+        let raw = jackett ? jackettHost : torrserverHost
+        if let port = Int(raw) ?? url?.port, (1024...65535).contains(port) { return port }
+        return jackett ? 9117 : 8090
+    }
+}
+
+enum ServiceProbe {
+    static func accepts(url: URL, status: Int, data: Data?) -> Bool {
+        guard status == 200, let data else { return false }
+        let body = String(decoding: data.prefix(32768), as: UTF8.self).lowercased()
+        if url.path == "/echo" { return body.hasPrefix("matrix.") || body.hasPrefix("torrserver") }
+        return body.contains("jackett")
     }
 }

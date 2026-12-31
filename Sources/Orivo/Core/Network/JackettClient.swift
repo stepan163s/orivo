@@ -134,6 +134,7 @@ public final class JackettClient: Sendable {
             throw NSError(domain: "JackettClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Jackett API Key not found. Please verify Jackett is installed or configure an external server API key."])
         }
         
+        guard await MainActor.run(body: { SettingsManager.shared.settings.useExternalServers || SettingsManager.shared.settings.useJackett }) else { throw URLError(.notConnectedToInternet) }
         let base = await getBaseURL()
         var urlComponents = URLComponents(string: "\(base)/api/v2.0/indexers/all/results")
         urlComponents?.queryItems = [
@@ -159,6 +160,7 @@ public final class JackettClient: Sendable {
     public func fetchIndexers() async throws -> [JackettIndexer] {
         let apiKey = await getJackettAPIKey()
         guard !apiKey.isEmpty else { return [] }
+        guard await MainActor.run(body: { SettingsManager.shared.settings.useExternalServers || SettingsManager.shared.settings.useJackett }) else { throw URLError(.notConnectedToInternet) }
         let base = await getBaseURL()
         guard let url = URL(string: "\(base)/api/v2.0/indexers") else { return [] }
         var urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)

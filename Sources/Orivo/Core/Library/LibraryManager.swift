@@ -3,7 +3,14 @@ import Combine
 
 @MainActor
 public final class LibraryManager: ObservableObject {
-    public static let shared = LibraryManager()
+    private static var loaded: LibraryManager?
+    public static var shared: LibraryManager {
+        if let loaded { return loaded }
+        let manager = LibraryManager()
+        loaded = manager
+        return manager
+    }
+    static func flushIfLoaded() { loaded?.flush() }
     
     @Published public var favorites: [TMDBMedia] = []
     @Published public var history: [TMDBMedia] = []
@@ -11,6 +18,15 @@ public final class LibraryManager: ObservableObject {
     private let favoritesURL: URL
     private let historyURL: URL
     
+    private var unreadable = Set<URL>()
+    private let writer = DispatchQueue(label: "com.orivo.library.write")
+    func flush() { writer.sync {} }
+
+    private var ignoreCloudHistory: Bool {
+        get { UserDefaults.standard.bool(forKey: "ignoreCloudHistoryAfterClear") }
+        set { UserDefaults.standard.set(newValue, forKey: "ignoreCloudHistoryAfterClear") }
+    }
+
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -27,15 +43,18 @@ public final class LibraryManager: ObservableObject {
         AppPerfTracker.shared.start("Load Library Local Data")
         defer { AppPerfTracker.shared.stop("Load Library Local Data") }
         
-        if let data = try? Data(contentsOf: favoritesURL),
-           let decoded = try? JSONDecoder().decode([TMDBMedia].self, from: data) {
-            self.favorites = decoded
+        func load(_ file: URL) -> [TMDBMedia] {
+            guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+            do { return try JSONDecoder().decode([TMDBMedia].self, from: Data(contentsOf: file)) }
+            catch {
+                LogManager.shared.log(serviceId: "system", text: "Library decoding failed for " + file.lastPathComponent, isError: true)
+                unreadable.insert(file)
+                return []
+            }
         }
-        if let data = try? Data(contentsOf: historyURL),
-           let decoded = try? JSONDecoder().decode([TMDBMedia].self, from: data) {
-            self.history = decoded
-        }
-        
+        favorites = load(favoritesURL)
+        history = load(historyURL)
+
         Task {
             await syncWithCUB()
         }
@@ -55,7 +74,7 @@ public final class LibraryManager: ObservableObject {
             await MainActor.run {
                 var updated = false
                 for cubItem in cubBookmarks {
-                    if !self.favorites.contains(where: { $0.id == cubItem.id }) {
+                    if !self.favorites.contains(where: { $0.id == cubItem.id && $0.isSeries == (cubItem.type == "tv") }) {
                         let media = TMDBMedia(
                             id: cubItem.id,
                             title: cubItem.title,
@@ -77,11 +96,12 @@ public final class LibraryManager: ObservableObject {
                 }
             }
             
+            guard !ignoreCloudHistory else { return }
             let cubHistory = try await CUBClient.shared.fetchTimeline()
             await MainActor.run {
                 var updated = false
-                for cubItem in cubHistory {
-                    if !self.history.contains(where: { $0.id == cubItem.id }) {
+                for cubItem in cubHistory where !ignoreCloudHistory && cubItem.time > 0 {
+                    if !self.history.contains(where: { $0.id == cubItem.id && $0.isSeries == (cubItem.type == "tv") }) {
                         let media = TMDBMedia(
                             id: cubItem.id,
                             title: "ID \(cubItem.id)",
@@ -92,7 +112,7 @@ public final class LibraryManager: ObservableObject {
                             voteAverage: nil,
                             releaseDate: nil,
                             firstAirDate: nil,
-                            mediaType: "movie"
+                            mediaType: cubItem.type ?? "movie"
                         )
                         self.history.append(media)
                         updated = true
@@ -107,29 +127,25 @@ public final class LibraryManager: ObservableObject {
         }
     }
     
-    public func saveFavorites() {
-        let favs = favorites
-        let url = favoritesURL
-        DispatchQueue.global(qos: .utility).async {
-            if let data = try? JSONEncoder().encode(favs) {
-                try? data.write(to: url, options: .atomic)
-            }
+    private func persist(_ snapshot: [TMDBMedia], at url: URL) {
+        guard !unreadable.contains(url) else { return }
+        writer.async {
+            do { try JSONEncoder().encode(snapshot).write(to: url, options: .atomic) }
+            catch { LogManager.shared.log(serviceId: "system", text: "Library save failed: \(error.localizedDescription)", isError: true) }
         }
     }
-    
-    public func saveHistory() {
-        let hist = history
-        let url = historyURL
-        DispatchQueue.global(qos: .utility).async {
-            if let data = try? JSONEncoder().encode(hist) {
-                try? data.write(to: url, options: .atomic)
-            }
-        }
+
+    public func saveFavorites() { persist(favorites, at: favoritesURL) }
+    public func saveHistory() { persist(history, at: historyURL) }
+
+    func restoreCloudHistory() async {
+        ignoreCloudHistory = false
+        await syncWithCUB()
     }
-    
+
     public func toggleFavorite(media: TMDBMedia) {
-        if favorites.contains(where: { $0.id == media.id }) {
-            favorites.removeAll(where: { $0.id == media.id })
+        if favorites.contains(where: { $0 == media }) {
+            favorites.removeAll(where: { $0 == media })
         } else {
             favorites.append(media)
         }
@@ -137,11 +153,11 @@ public final class LibraryManager: ObservableObject {
     }
     
     public func isFavorite(media: TMDBMedia) -> Bool {
-        return favorites.contains(where: { $0.id == media.id })
+        return favorites.contains(where: { $0 == media })
     }
     
     public func addToHistory(media: TMDBMedia) {
-        history.removeAll(where: { $0.id == media.id })
+        history.removeAll(where: { $0 == media })
         history.insert(media, at: 0)
         if history.count > 50 {
             history.removeLast()
@@ -150,6 +166,7 @@ public final class LibraryManager: ObservableObject {
     }
     
     public func clearHistory() {
+        ignoreCloudHistory = true
         history.removeAll()
         saveHistory()
     }
