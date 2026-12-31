@@ -26,3 +26,7 @@ image.png
 
 # Local Android client prototype (kept out of the macOS repository)
 /android-lampa/
+
+# Local audit and agent files
+/AUDIT_REPORT.md
+/.agent_context/
